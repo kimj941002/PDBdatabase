@@ -58,6 +58,24 @@ class Collect(unittest.TestCase):
         self.assertEqual(parse_branched_linkage(entry),
                          {"C": {"linked_chain": "X", "linked_position": 11, "linked_residue": "ASN"}})
 
+    def test_rcsb_field_spelling_change(self):
+        """RCSB 가 항목 표기를 바꿔도 DOI·pH·공간군이 비지 않는다."""
+        from pdb_database.collectors.pdb import extract_crystal_info, extract_doi_and_date
+        for doi, ph, sg in (("pdbx_database_id_doi", "p_h", "space_group_name_hm"),
+                            ("pdbx_database_id_DOI", "pH", "space_group_name_H_M")):
+            entry = {"citation": [{doi: "10.1/x"}], "exptl_crystal_grow": [{ph: 7.5}], "symmetry": {sg: "C 1 2 1"}}
+            self.assertEqual(extract_doi_and_date(entry)[0], "10.1/x")
+            info = extract_crystal_info(entry, "X-RAY DIFFRACTION")
+            self.assertEqual((info["crystal_ph"], info["space_group"]), (7.5, "C 1 2 1"))
+
+    def test_partial_chembl_download_is_an_error(self):
+        """일부만 받은 활성 데이터를 '수집 완료'로 저장하지 않는다."""
+        from pdb_database.collectors import chembl
+        pages = [{"activities": [{"a": 1}], "page_meta": {"total_count": 3}}, None]
+        with mock.patch.object(chembl, "api_call_strict", side_effect=pages), \
+                mock.patch.object(chembl.time, "sleep"), self.assertRaises(chembl.ApiUnavailable):
+            chembl.fetch_activities("X")
+
     def test_names(self):
         self.assertTrue(ACCESSION_RE.fullmatch("P08581"))
         self.assertFalse(ACCESSION_RE.fullmatch("CDK2"))

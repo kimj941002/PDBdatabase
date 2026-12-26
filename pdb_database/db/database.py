@@ -253,6 +253,25 @@ def get_structure_owners(structure_ids: list[str]) -> dict[str, str]:
         return {r[0]: r[1] for r in conn.execute(stmt, {"ids": list(structure_ids)}).all()}
 
 
+def has_structures(uniprot_id: str) -> bool:
+    with read_conn() as conn:
+        return conn.execute(text("SELECT EXISTS (SELECT 1 FROM pdb_structures WHERE uniprot_id = :uid)"),
+                            {"uid": uniprot_id}).scalar()
+
+
+def get_structures_missing_info(uniprot_id: str) -> list[str]:
+    """DOI 가 없거나, X-ray 인데 공간군이 없는 구조 — 다음 수집 때 기본 정보를 다시 받는다."""
+    with read_conn() as conn:
+        rows = conn.execute(text("""
+            SELECT structure_id FROM pdb_structures
+            WHERE uniprot_id = :uid AND source = 'PDB'
+              AND (COALESCE(trim(doi), '') = ''
+                   OR (method ILIKE '%X-RAY%' AND COALESCE(space_group, '') = ''))
+            ORDER BY structure_id
+        """), {"uid": uniprot_id}).all()
+    return [r[0] for r in rows]
+
+
 # ── 수집 단계 완료 표시 ──
 # 단계가 '성공'했을 때만 시각을 남긴다. NULL 이면 다음 수집 때 다시 시도하므로
 # 중간에 끊긴 수집이 영구 누락으로 굳지 않는다.

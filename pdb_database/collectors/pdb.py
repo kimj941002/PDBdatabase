@@ -11,13 +11,22 @@ from pdb_database.config import (
     MAX_WORKERS
 )
 from pdb_database.utils import api_call_strict, create_cached_session
-from pdb_database.db.database import insert_structure, get_structure_owners
+from pdb_database.db.database import get_structure_owners, get_structures_missing_info, insert_structure
 
 # 수용액(물) 및 흔한 버퍼 이온 — 리간드로 취급하지 않음
 EXCLUDE_LIGANDS = {
     "HOH", "DOD", "H2O",  # 물
     "EDO", "PEG",          # 흔한 결정화 시약
 }
+
+
+def _field(data: dict, name: str):
+    """RCSB 응답의 항목을 대소문자·밑줄 차이와 무관하게 읽는다.
+    2026년에 pdbx_database_id_doi → pdbx_database_id_DOI, p_h → pH 처럼 표기가 바뀌어 값이 조용히 비었다."""
+    if name in data:
+        return data[name]
+    want = name.replace("_", "").lower()
+    return next((v for k, v in data.items() if k.replace("_", "").lower() == want), None)
 
 
 def fetch_entry_info(pdb_id: str, session) -> dict | None:
@@ -93,7 +102,7 @@ def extract_crystal_info(entry_data: dict, method: str) -> dict:
     if grow_list:
         grow = grow_list[0]
         crystal["crystal_method"]  = grow.get("method")
-        ph = grow.get("p_h")
+        ph = _field(grow, "pH")
         crystal["crystal_ph"]      = float(ph) if ph is not None else None
         temp = grow.get("temp")
         crystal["crystal_temp"]    = float(temp) if temp is not None else None
@@ -101,7 +110,7 @@ def extract_crystal_info(entry_data: dict, method: str) -> dict:
 
     # 공간군
     symmetry = entry_data.get("symmetry", {})
-    crystal["space_group"] = symmetry.get("space_group_name_hm")
+    crystal["space_group"] = _field(symmetry, "space_group_name_H_M")
 
     return crystal
 
@@ -112,7 +121,7 @@ def extract_doi_and_date(entry_data: dict) -> tuple[str | None, str | None]:
     doi = None
     citations = entry_data.get("citation", [])
     for cit in citations:
-        doi_val = cit.get("pdbx_database_id_doi")
+        doi_val = _field(cit, "pdbx_database_id_DOI")
         if doi_val:
             doi = doi_val
             break
@@ -343,7 +352,7 @@ def fetch_all_structures(pdb_ids: list[str], target_uniprot_id: str,
                          progress_callback=None) -> tuple[list[dict], int]:
     """
     PDB ID 목록 전체를 병렬로 처리하여 구조 정보를 수집합니다.
-    이미 DB에 수집된 PDB ID는 건너뛰고 신규 항목만 처리합니다 (증분 수집).
+    이미 DB에 수집된 PDB ID는 건너뛰고 신규 항목과 기본 정보가 빈 구조만 처리합니다 (증분 수집).
     수집된 데이터는 pdb_structures 테이블에 자동 저장됩니다.
 
     Parameters:
@@ -361,9 +370,11 @@ def fetch_all_structures(pdb_ids: list[str], target_uniprot_id: str,
     shared = sorted(pid for pid, uid in owners.items() if uid != target_uniprot_id)
     if shared:
         print(f"[INFO] 다른 단백질에 이미 등록된 구조 {len(shared)}개: {', '.join(shared[:10])}")
-    target_ids = [pid for pid in pdb_ids if pid not in existing_ids]
+    # DOI·공간군이 비어 있는 구조는 다시 받는다 (표기 변경으로 누락된 값, 등록 뒤에 나온 논문)
+    incomplete = set(get_structures_missing_info(target_uniprot_id))
+    target_ids = [pid for pid in pdb_ids if pid not in existing_ids or pid in incomplete]
     total = len(target_ids)
-    print(f"[INFO] UniProt PDB 전체: {len(pdb_ids)}개 | 이미 수집: {len(existing_ids)}개 | 신규 수집 대상: {total}개")
+    print(f"[INFO] UniProt PDB 전체: {len(pdb_ids)}개 | 이미 수집: {len(existing_ids)}개 | 수집 대상: {total}개 (보완 {len(incomplete)}개)")
 
     if total == 0:
         print("[OK] 신규 수집 대상 없음. 기존 데이터를 그대로 사용합니다.")

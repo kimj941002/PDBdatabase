@@ -19,6 +19,7 @@ import time
 
 import requests
 
+from pdb_database.utils import ApiUnavailable, api_call_strict
 from pdb_database.db.database import (
     upsert_compounds_bulk,
     upsert_bioactivities_bulk,
@@ -83,9 +84,10 @@ def get_target_chembl_id(uniprot_acc: str) -> str | None:
 
 # ── 활성 데이터 페이지 수집 ──────────────────────────────────
 def fetch_activities(target_chembl_id: str) -> list[dict]:
-    """pChEMBL 값이 있는 활성 레코드 전체 수집."""
+    """pChEMBL 값이 있는 활성 레코드 전체 수집.
+    끝까지 받지 못하면 예외 — 일부만 저장하고 '수집 완료'로 보이는 일을 막는다."""
     all_records: list[dict] = []
-    offset = 0
+    offset = total = 0
     url = (f"{CHEMBL_BASE}/activity"
            f"?target_chembl_id={target_chembl_id}"
            f"&pchembl_value__isnull=false"
@@ -93,13 +95,7 @@ def fetch_activities(target_chembl_id: str) -> list[dict]:
 
     while True:
         page_url = f"{url}&offset={offset}"
-        try:
-            resp = requests.get(page_url, timeout=REQUEST_TIMEOUT)
-            resp.raise_for_status()
-            data = resp.json()
-        except Exception as e:
-            print(f"[ERROR] 활성 데이터 수집 실패 (offset={offset}): {e}")
-            break
+        data = api_call_strict(page_url) or {}
 
         activities = data.get("activities", [])
         if not activities:
@@ -112,6 +108,8 @@ def fetch_activities(target_chembl_id: str) -> list[dict]:
             break
         time.sleep(0.3)  # 레이트리밋 방지
 
+    if len(all_records) < total:
+        raise ApiUnavailable(f"ChEMBL 활성 데이터를 {total}건 중 {len(all_records)}건만 받았습니다.")
     return all_records
 
 
@@ -129,13 +127,8 @@ def fetch_molecule_meta(chembl_ids: list[str]) -> dict[str, dict]:
         url = (f"{CHEMBL_BASE}/molecule"
                f"?molecule_chembl_id__in={','.join(chunk)}"
                f"&format=json&limit={CHUNK}")
-        try:
-            resp = requests.get(url, timeout=REQUEST_TIMEOUT)
-            resp.raise_for_status()
-            mols = resp.json().get("molecules", [])
-        except Exception as e:
-            print(f"[WARN] molecule 벌크 조회 실패 (chunk {ci//CHUNK+1}): {e}")
-            continue
+        # 실패를 건너뛰면 임상 단계가 비어 약물 목록에서 빠지므로 예외로 알린다
+        mols = (api_call_strict(url) or {}).get("molecules", [])
         for m in mols:
             cid = m.get("molecule_chembl_id")
             if not cid:

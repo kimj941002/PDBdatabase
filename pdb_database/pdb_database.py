@@ -16,6 +16,7 @@ from .ag_grid import ag_grid
 from pdb_database.db.database import (
     find_protein_id,
     get_proteins_overview,
+    has_structures,
     get_protein,
     get_structures_by_uniprot,
     get_mutations_bulk,
@@ -345,7 +346,7 @@ def _build_detail(sid: str) -> dict:
         lid = (l.get("ligand_id") or "").strip()
         l["ligand_id"] = lid
         l["ligand_name"] = l.get("ligand_name") or ""
-        l["img_url"] = (f"https://cdn.rcsb.org/images/ccd/labeled/{lid[0].upper()}/{lid}.svg"
+        l["img_url"] = (f"https://cdn.rcsb.org/images/ccd/labeled/{lid}.svg"
                         if lid else "")
         l["rcsb_url"] = (f"https://www.rcsb.org/ligand/{lid}" if lid else "")
     v.detail_ligands = ligs
@@ -747,6 +748,7 @@ class State(rx.State):
             self.notice = ""
             self.collect_status = "로딩 중..."
             self.query = ""
+        await self._finish_collect(uid)
         if await self._show_protein(uid, seq):
             return State.fetch_chembl
 
@@ -772,7 +774,9 @@ class State(rx.State):
                 self.collect_status = ""
                 self.db_error = _friendly_error(e)
             return
-        if not uid:
+        if uid:
+            await self._finish_collect(uid)
+        else:
             uid = await self._collect(q)
         if uid and await self._show_protein(uid, seq):
             return State.fetch_chembl
@@ -791,6 +795,16 @@ class State(rx.State):
             self.notice = ""
         if await self._collect(uid):
             await self._show_protein(uid, seq)
+
+    async def _finish_collect(self, uid: str):
+        """(백그라운드 전용) 이름만 저장되고 구조가 0개인 단백질은 이전 수집이 끊긴 것 → 이어서 수집.
+        실패해도 저장된 정보는 열 수 있게 그대로 돌아온다."""
+        try:
+            done = await asyncio.to_thread(has_structures, uid)
+        except Exception:
+            return      # 연결 문제는 이어지는 조회가 안내한다
+        if not done:
+            await self._collect(uid)
 
     async def _collect(self, q: str) -> str | None:
         """(백그라운드 전용) 수집을 스레드에서 돌리며 진행률을 1초마다 표시. 실패 시 None."""
@@ -2432,8 +2446,11 @@ def _collected_card(p: dict) -> rx.Component:
                 rx.heading(p["gene_name"], size="4", weight="bold",
                            color=rx.color("gray", 12)),
                 rx.spacer(),
-                rx.badge(p["n_pdb"].to_string() + " PDB", variant="soft",
-                         color_scheme="iris", size="1"),
+                rx.cond(p["n_pdb"].to(int) > 0,
+                        rx.badge(p["n_pdb"].to_string() + " PDB", variant="soft",
+                                 color_scheme="iris", size="1"),
+                        rx.badge("수집 필요", variant="soft", color_scheme="amber", size="1",
+                                 title="저장된 구조가 없습니다. 열면 이어서 수집합니다")),
                 width="100%", align="center",
             ),
             rx.badge(p["uniprot_id"], variant="soft", color_scheme="gray", size="1", radius="full"),
@@ -2468,8 +2485,12 @@ def _center_search() -> rx.Component:
                 ),
                 on_submit=State.search, width="auto",
             ),
-            rx.cond(State.collecting,
-                    rx.hstack(rx.spinner(), rx.text(State.collect_status), spacing="2")),
+            # 상태 표시 자리를 미리 비워 두어, 나타날 때 아래 카드가 밀리지 않게 한다
+            rx.center(
+                rx.cond(State.collecting,
+                        rx.hstack(rx.spinner(), rx.text(State.collect_status), spacing="2")),
+                min_height="1.75rem", width="100%",
+            ),
             rx.cond((State.db_error != "") & ~State.collecting,
                     rx.button("목록 다시 불러오기", on_click=State.load_collected, variant="soft")),
             rx.cond(State.not_found,
@@ -2481,7 +2502,7 @@ def _center_search() -> rx.Component:
                 rx.vstack(
                     rx.hstack(
                         rx.icon("history", size=15, color=rx.color("gray", 10)),
-                        rx.text("수집 완료 — 클릭해서 바로 열기", size="2",
+                        rx.text("수집한 단백질 — 클릭해서 바로 열기", size="2",
                                 weight="bold", color=rx.color("gray", 11)),
                         spacing="2", align="center",
                     ),
@@ -2489,13 +2510,14 @@ def _center_search() -> rx.Component:
                         rx.foreach(State.collected_proteins, _collected_card),
                         wrap="wrap", spacing="3", justify="center",
                     ),
-                    spacing="3", align="center", width="100%", margin_top="1.5rem",
+                    spacing="3", align="center", width="100%",
                 ),
             ),
             spacing="4", align="center", width="100%",
             on_mount=State.load_collected,
         ),
-        min_height="72vh", width="100%",
+        # 위쪽 고정: 세로 가운데 정렬이면 목록이 뜰 때 검색창이 위로 밀려 다른 카드를 누르게 된다
+        align_items="flex-start", padding_top="14vh", min_height="72vh", width="100%",
     )
 
 
