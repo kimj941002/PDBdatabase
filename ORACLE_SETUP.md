@@ -5,7 +5,10 @@
 >
 > **역할**: 🧑 = 사용자(웹 콘솔 클릭 + SSH 접속) / 🤖 = Claude(명령어 전부 제공 + 데이터 이전 + 문제해결)
 >
-> **진행 방식**: 아래를 위→아래 순서로. **각 단계에서 막히거나 에러가 나면 그 화면/출력을 저에게 붙여넣으세요.** 바로 잡아드립니다. 한 번에 다 하려 하지 말고 단계별로 확인하며 갑니다.
+> ⚠️ 나중에 고려할 선택지다. 현재 권장은 [OPERATE.md](OPERATE.md). Oracle 은 사용량이 적은(7일간 CPU·네트워크·메모리 20% 미만)
+> 무료 서버를 회수할 수 있으므로, 옮기더라도 매일 백업이 꼭 필요하다. 이 문서의 절차는 실제 서버에서 시험하지 않았다.
+>
+> **진행 방식**: 아래를 위→아래 순서로. **막히면 에러 메시지를 붙여넣되, 비밀번호·연결 주소·API 키는 지우고 보내세요.** 바로 잡아드립니다. 한 번에 다 하려 하지 말고 단계별로 확인하며 갑니다.
 
 ---
 
@@ -41,15 +44,8 @@
 3. **Create** → 몇 분 후 상태 **RUNNING**.
 4. 인스턴스 상세에서 **Public IP address** 를 메모 (예: `152.x.x.x`). → 저에게 알려주세요.
 
-## PHASE 3 🧑 — 방화벽(포트) 열기 (Oracle 콘솔)
-앱이 쓸 포트(**8080**)를 외부에 개방합니다.
-1. 인스턴스 상세 → **Virtual cloud network** 링크 클릭 → **Security Lists** → 기본 목록 클릭
-2. **Add Ingress Rules**:
-   - Source CIDR: `0.0.0.0/0`
-   - IP Protocol: **TCP**
-   - Destination Port Range: `8080`
-   - **Add Ingress Rules** 저장
-   - (SSH 22 는 이미 열려 있음)
+## PHASE 3 — (삭제) 포트는 열지 않는다
+앱은 서버 안에서만 열리고, 접속은 PHASE 8 의 Tailscale 로 한다. 8080 을 인터넷에 열면 암호화 없이 비밀번호가 오간다.
 
 ## PHASE 4 🧑 — SSH 접속 (PowerShell)
 PC의 PowerShell에서 (키 경로·IP 본인 것으로):
@@ -74,13 +70,13 @@ sudo apt update && sudo apt -y upgrade
 sudo apt -y install python3 python3-venv python3-pip git postgresql postgresql-contrib
 ```
 
-**(2) pgvector 확장** (의미검색용 — 현재 앱은 미사용이라, 설치 실패해도 제가 스키마에서 빼고 진행 가능)
+**(2) pgvector 확장** (의미검색용 — 없으면 복원할 때 그 표만 건너뜀)
 ```bash
 PGVER=$(ls /usr/lib/postgresql/ | head -1)
-sudo apt -y install postgresql-$PGVER-pgvector || echo "pgvector 없음 → Claude에게 알려주세요(스킵 처리)"
+sudo apt -y install postgresql-$PGVER-pgvector || echo "pgvector 없음 - 그대로 진행"
 ```
 
-**(3) DB·사용자 생성** (비밀번호 `STRONGPASS` 는 제가 안전한 값으로 지정해 드림)
+**(3) DB·사용자 생성** (`STRONGPASS` 는 직접 정한 긴 값으로 바꾼다)
 ```bash
 sudo -u postgres psql -c "CREATE USER pdbuser WITH PASSWORD 'STRONGPASS';"
 sudo -u postgres psql -c "CREATE DATABASE pdb OWNER pdbuser;"
@@ -92,36 +88,29 @@ sudo -u postgres psql -d pdb -c "CREATE EXTENSION IF NOT EXISTS vector;" || true
 cd ~ && git clone https://github.com/kimj941002/protein-construct-builder.git
 cd protein-construct-builder && git checkout supabase-migration
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-reflex.txt
 ```
 
-**(5) 접속 정보 파일 만들기** (`.streamlit/secrets.toml`)
-- 여기에 **로컬 DB 주소(DATABASE_URL)** + **ANTHROPIC_API_KEY** + (이전용) Supabase 값을 넣습니다.
-- 민감 정보라, 제가 형식을 드리면 사용자님이 값만 채워 만드시거나, 제가 안전 값으로 채운 명령을 드립니다. 예:
-```bash
-mkdir -p ~/protein-construct-builder/.streamlit
-cat > ~/protein-construct-builder/.streamlit/secrets.toml <<'EOF'
+**(5) 접속 정보 파일** — 서버에서 `nano .streamlit/secrets.toml` 로 직접 입력한다(채팅에 붙여넣지 않는다).
+```toml
 DATABASE_URL = "postgresql://pdbuser:STRONGPASS@localhost:5432/pdb"
-ANTHROPIC_API_KEY = "sk-ant-..."     # 데스크탑 secrets.toml 에서 복사
-# ↓ 이전(마이그레이션) 동안만 필요, 끝나면 지워도 됨
-SUPABASE_PROJECT_REF = "izgdypalbnauzidoffyx"
-SUPABASE_POOLER_HOST = "aws-1-ap-northeast-2.pooler.supabase.com"
-SUPABASE_DB_PASSWORD = "..."          # 데스크탑 값 복사
-SUPABASE_SERVICE_KEY = "..."          # 데스크탑 값 복사
-EOF
+ANTHROPIC_API_KEY = "sk-ant-..."
+SUPABASE_PROJECT_REF = "..."        # 업로드한 PDF 저장소(Supabase Storage)를 계속 쓸 때만
+SUPABASE_SERVICE_KEY = "..."
 ```
 
-## PHASE 6 🤖 — Supabase 데이터 → 서버 로컬 Postgres 이전
-> ⚠️ 이 단계 동안 **Supabase 를 Restore(Active)** 상태로 켜두세요(원본을 읽어와야 함).
+## PHASE 6 — 데이터 옮기기 (PC 의 백업에서)
+PC PowerShell 에서 최신 백업을 서버로 보낸다.
+```powershell
+python -X utf8 -m ops.backup
+scp -i C:\Users\jk941\.ssh\pdb.key -r "$env:USERPROFILE\PDB_backups\pdb-날짜-시각" ubuntu@<PUBLIC_IP>:~/backup
+```
+서버에서 복원한다. 행 수와 내용이 백업과 같을 때만 저장된다.
 ```bash
-cd ~/protein-construct-builder && source .venv/bin/activate
-NEON_DATABASE_URL="postgresql://pdbuser:STRONGPASS@localhost:5432/pdb" python migrate_to_neon.py
+python -X utf8 -m ops.restore ~/backup --url "postgresql://pdbuser:STRONGPASS@localhost:5432/pdb"
 ```
-- 스크립트가 스키마 생성 + 전체 데이터 복사 + **행 수 대조 검증**까지 자동으로 합니다.
-- 끝나면 이제 데이터는 **서버 로컬 Postgres** 에 있습니다. (Supabase 는 더 안 씀)
 
-## PHASE 7 🤖 — 앱을 24시간 서비스로 등록 (systemd)
-공개 주소로 접속되게 `API_URL` 을 지정하고, 꺼지지 않게 서비스 등록:
+## PHASE 7 — 앱을 24시간 서비스로 등록 (systemd)
 ```bash
 sudo tee /etc/systemd/system/pdb.service >/dev/null <<EOF
 [Unit]
@@ -131,8 +120,7 @@ After=network.target postgresql.service
 [Service]
 User=ubuntu
 WorkingDirectory=/home/ubuntu/protein-construct-builder
-Environment=API_URL=http://<PUBLIC_IP>:8080
-ExecStart=/home/ubuntu/protein-construct-builder/.venv/bin/python -X utf8 -m reflex run --env prod --backend-port 8080
+ExecStart=/home/ubuntu/protein-construct-builder/.venv/bin/python -X utf8 -m ops.serve --no-browser
 Restart=always
 RestartSec=5
 
@@ -141,32 +129,22 @@ WantedBy=multi-user.target
 EOF
 sudo systemctl daemon-reload
 sudo systemctl enable --now pdb
-sudo systemctl status pdb --no-pager
 ```
 
-**서버 OS 방화벽도 열기** (Oracle Ubuntu 는 iptables 로 기본 차단):
+## PHASE 8 — 접속
 ```bash
-sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 8080 -j ACCEPT
-sudo netfilter-persistent save
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+sudo tailscale serve --bg 8060
 ```
-
-## PHASE 8 🧑 — 접속 확인
-아무 컴퓨터 브라우저에서:
-```
-http://<PUBLIC_IP>:8080
-```
-→ 앱이 뜨고, 클릭이 빠릿하면 성공. (첫 빌드로 서비스 기동에 2~3분 걸릴 수 있음)
-
-## PHASE 9 🤖 — 보안 (공개 노출이므로 필수)
-- 지금 앱은 **인증이 없어** URL 아는 사람은 누구나 접속합니다. → **공유 비밀번호 게이트를 복원**해 드리겠습니다(간단한 코드 추가 + 재시작).
-- (선택) 도메인 있으면 Caddy 로 **HTTPS** + 예쁜 주소 설정 가능.
+나온 `https://....ts.net` 주소를 같은 Tailscale 계정으로 로그인한 PC·폰에서 연다.
 
 ---
 
 ## 완료 후 그림
 ```
 [Oracle VM · 서울 · 24시간]  Reflex 앱 + PostgreSQL   ← 앱·DB 한 곳 = 빠름
-        │ http://<PUBLIC_IP>:8080 (+비번)
+        │ Tailscale https 주소
 [노트북 / 회사 / 폰 어디서나]  브라우저 접속
 ```
 - 집 PC 안 켜도 됨 · 자동정지 없음 · 구독료 0원 · 데이터는 내 서버 소유.
@@ -180,7 +158,7 @@ http://<PUBLIC_IP>:8080
 ## 자주 막히는 곳 (미리 안내)
 - **ARM 인스턴스 "Out of capacity"**: 흔합니다. OCPU 낮추거나 시간 두고 재시도, 또는 AMD Micro(1GB)로 시작.
 - **SSH 접속 안 됨**: 키 경로/IP 확인, `icacls` 로 키 권한 조정(위 PHASE 4).
-- **8080 접속 안 됨**: Oracle Security List(PHASE 3) **와** 서버 iptables(PHASE 7) **둘 다** 열어야 함.
-- **pgvector 설치 실패**: 앱이 현재 안 쓰므로, 알려주시면 스키마에서 제외하고 진행.
+- **화면이 안 열림**: `sudo systemctl status pdb`, `tailscale status` 확인.
+- **pgvector 설치 실패**: 무시하고 진행해도 된다.
 
-**진행하실 때 각 PHASE 결과(특히 IP, 에러 메시지)를 저에게 알려주시면 다음 명령을 사용자님 값에 맞춰 정확히 드리겠습니다.**
+

@@ -5,8 +5,8 @@ tunnel: <TUNNEL_ID>
 credentials-file: C:\Users\jk941\.cloudflared\<TUNNEL_ID>.json
 
 ingress:
-  # 공개 주소 → 로컬 Caddy(8080) → Reflex(프론트3000+백엔드8000)
+  # 공개 주소 → 내 PC 앱 (deploy/start_selfhost.ps1 이 8060 포트로 실행)
   - hostname: pdb.example.com
-    service: http://localhost:8080
+    service: http://localhost:8060
   # 그 외는 404
   - service: http_status:404

@@ -1,3 +1,6 @@
+> ⚠️ **지금은 쓰지 않는 방법이다.** Reflex Cloud 무료 서버는 쓰지 않으면 꺼지고, 화면과 서버의 주소가 달라
+> 현재의 비밀번호 방식(access_gate.py)과도 맞지 않는다. [OPERATE.md](../OPERATE.md) 를 따른다.
+
 # 배포 가이드 (간단) — Reflex Cloud + 공유 비밀번호
 
 내 PC를 켜둘 필요도, Caddy·Cloudflare·터미널 3개도 **전혀 필요 없음.**
