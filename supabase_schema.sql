@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS pdb_structures (
     doi               TEXT,
     deposition_date   TEXT
 );
+-- 수집 완료 표시(complex_done_at, mutations_done_at)는 여기 넣지 않는다. database.ensure_collect_schema 가
+-- 컬럼을 추가하면서 기존 자료를 완료로 표시하는데, 컬럼이 먼저 있으면 그 표시가 건너뛰어진다.
 CREATE INDEX IF NOT EXISTS idx_pdb_structures_uniprot ON pdb_structures(uniprot_id);
 
 -- ── 4. structure_mutations ──────────────────────────────────
@@ -283,6 +285,7 @@ DROP VIEW IF EXISTS compound_activity_summary;
 ALTER TABLE compounds ALTER COLUMN max_phase TYPE NUMERIC USING max_phase::numeric;
 ALTER TABLE compounds ADD COLUMN IF NOT EXISTS molecule_type   TEXT;
 ALTER TABLE compounds ADD COLUMN IF NOT EXISTS clinical_status TEXT;
+ALTER TABLE compounds ADD COLUMN IF NOT EXISTS first_approval  INTEGER;
 DROP TABLE IF EXISTS drug_indications CASCADE;   -- 대표 Indication 제거(요청)
 
 -- 약물 임상시험 (ClinicalTrials.gov v2) — 임상 진행상황 파악
