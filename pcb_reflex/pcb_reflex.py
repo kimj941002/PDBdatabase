@@ -67,7 +67,7 @@ def _keep_warm():
     """유휴 시 서버를 끄는 무료 호스팅(Reflex Cloud/fly.io)용: 자기 공개 URL 을 주기적으로 호출한다.
     그 환경(FLY_APP_NAME 존재)에서만 동작하고, 내 PC 실행에서는 아무 일도 하지 않는다."""
     app = os.environ.get("FLY_APP_NAME")
-    if not app:
+    if not app or os.environ.get("KEEP_WARM") == "0":    # 무료 사용량을 아끼려면 KEEP_WARM=0
         return
     import time
     import urllib.request
@@ -2601,7 +2601,7 @@ def index() -> rx.Component:
 required_password()    # 공개용인데 비밀번호가 비어 있으면 여기서 멈춘다
 
 app = rx.App(
-    # 공개용이면 비밀번호, 아니면 내 PC·Tailscale 전용 (access_gate.py)
+    # 이 PC 에서 ops.serve 로 실행할 때만 접속 제한. Reflex Cloud 에서는 그대로 통과 (access_gate.py)
     api_transformer=protect,
     # theme 은 rxconfig.py 의 RadixThemesPlugin 에서 설정(appearance="dark").
     stylesheets=["styles.css"],

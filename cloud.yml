@@ -1,0 +1,6 @@
+# Reflex Cloud 배포 설정 (reflex deploy 가 자동으로 읽음). 비밀값은 여기 넣지 않는다.
+name: pdb-builder
+# DB(Supabase)가 서울이라 가장 가까운 도쿄. 지정하지 않으면 미국 서부에 배포되어 클릭마다 태평양을 왕복한다.
+regions:
+  nrt: 1
+envfile: prod.env

@@ -127,10 +127,17 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.call(self.http("/_gate", "POST"), b"password=x")[0][0]["status"], 429)
 
     def test_public_without_password_refuses_to_start(self):
-        with mock.patch.dict("os.environ", {"API_URL": "https://x"}), \
+        with mock.patch.dict("os.environ", {"PDB_SHARE": "1"}), \
                 mock.patch("db_config._load_secrets", return_value={"APP_PASSWORD": ""}):
             with self.assertRaises(RuntimeError):
                 access_gate.required_password()
+
+    def test_cloud_deploy_is_not_blocked(self):
+        app = object()
+        with mock.patch.dict("os.environ", {"PDB_LOCAL_SERVE": "", "PDB_SHARE": ""}):
+            self.assertIs(access_gate.protect(app), app)
+        with mock.patch.dict("os.environ", {"PDB_LOCAL_SERVE": "1", "PDB_SHARE": ""}):
+            self.assertIsInstance(access_gate.protect(app), access_gate.LocalOnly)
 
 
 class MutationMapping(unittest.TestCase):

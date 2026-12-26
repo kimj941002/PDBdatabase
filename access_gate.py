@@ -2,9 +2,10 @@
 # 공유 비밀번호 문 (ASGI 미들웨어). 화면·websocket(/_event)·업로드 파일(/_upload)을 모두 서버 입구에서 막는다.
 # 화면 요소만 숨기는 방식은 websocket 으로 직접 이벤트를 보내면 우회되므로 쓰지 않는다.
 #
-# 켜지는 조건: 공개용 실행(ops.serve --share) 또는 API_URL(공개 주소) 설정.
+# ops.serve 로 이 PC 에서 실행할 때만 쓴다. Reflex Cloud 배포에는 적용되지 않는다(화면과 서버 주소가 달라 쿠키가 막힘).
+# 비밀번호: ops.serve --share 일 때 켜진다.
 # 공개용인데 APP_PASSWORD 가 비어 있으면 앱이 시작되지 않는다(무방비 공개 방지).
-# 꺼져 있을 때는 LocalOnly 가 내 PC·Tailscale 주소로 온 요청만 받는다. 터널을 실수로 연결해도 열리지 않는다.
+# --share 가 아니면 LocalOnly 가 내 PC·Tailscale 주소로 온 요청만 받는다. 터널을 실수로 연결해도 열리지 않는다.
 from __future__ import annotations
 
 import asyncio
@@ -32,7 +33,7 @@ border-radius:10px;border:1px solid #43484e;background:#212225;color:inherit}}bu
 
 def required_password() -> str:
     """문을 켜야 하면 비밀번호, 아니면 빈 문자열."""
-    if not (os.environ.get("API_URL") or os.environ.get("PDB_SHARE")):
+    if not os.environ.get("PDB_SHARE"):
         return ""
     from db_config import _load_secrets
     pw = str(_load_secrets().get("APP_PASSWORD") or os.environ.get("APP_PASSWORD") or "")
@@ -43,7 +44,9 @@ def required_password() -> str:
 
 
 def protect(asgi):
-    """앱 전체를 감싼다: 공개용이면 비밀번호, 아니면 내 PC·Tailscale 전용."""
+    """ops.serve 실행이면 앱 전체를 감싼다: --share 는 비밀번호, 아니면 내 PC·Tailscale 전용."""
+    if not os.environ.get("PDB_LOCAL_SERVE"):
+        return asgi
     pw = required_password()
     return PasswordGate(asgi, pw) if pw else LocalOnly(asgi)
 

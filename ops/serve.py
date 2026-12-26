@@ -89,7 +89,7 @@ def main() -> int:
     sys.path.insert(0, str(ROOT))
     os.environ.pop("API_URL", None)
     os.environ.update(REFLEX_API_URL=f"http://localhost:{a.port}", REFLEX_USE_GRANIAN="false",
-                      PDB_SHARE="1" if a.share else "")
+                      PDB_SHARE="1" if a.share else "", PDB_LOCAL_SERVE="1")
     if a.share:
         from access_gate import required_password
         required_password()          # 비밀번호가 비어 있으면 빌드 전에 바로 알린다

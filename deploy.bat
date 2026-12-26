@@ -1,0 +1,23 @@
+@echo off
+rem Reflex Cloud 배포: 더블클릭하면 이 폴더의 코드가 올라간다 (설정: cloud.yml, 안내: OPERATE.md)
+chcp 65001 >nul
+cd /d "%~dp0"
+python -X utf8 deploy\make_env.py || goto fail
+python -X utf8 -m reflex login || goto fail
+python -X utf8 -m reflex deploy ^
+  --exclude-from-backend prod.env ^
+  --exclude-from-backend protein_api_cache.sqlite ^
+  --exclude-from-backend uploaded_files ^
+  --exclude-from-backend deploy ^
+  --exclude-from-backend reflex.lock ^
+  --exclude-from-backend old_version ^
+  --exclude-from-backend archive_legacy_code || goto fail
+echo.
+echo [OK] 업로드가 끝났습니다. 서버 빌드가 끝나면 위 주소로 접속하세요.
+pause
+exit /b 0
+:fail
+echo.
+echo [!] 배포하지 못했습니다. 위 메시지를 확인하세요.
+pause
+exit /b 1
