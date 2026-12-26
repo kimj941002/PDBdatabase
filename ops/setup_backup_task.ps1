@@ -9,7 +9,7 @@ $python = (Get-Command python).Source
 if (-not (Test-Path (Join-Path $root ".streamlit\secrets.toml"))) { throw "$root\.streamlit\secrets.toml 이 없습니다. 앱을 쓰는 폴더에서 실행하세요." }
 $out = Join-Path $env:USERPROFILE "PDB_backups"
 New-Item -ItemType Directory -Force $out | Out-Null
-$cmd = "& '$python' -X utf8 -m ops.backup --keep $Keep *> '$out\last_run.log'; exit `$LASTEXITCODE"
+$cmd = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; & '$python' -X utf8 -m ops.backup --keep $Keep *> '$out\last_run.log'; exit `$LASTEXITCODE"
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -WorkingDirectory $root `
   -Argument "-NoProfile -WindowStyle Hidden -Command `"$cmd`""
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
