@@ -5,10 +5,15 @@
 from __future__ import annotations
 import json
 import os
+import re
 import requests
 from config import UNIPROT_API, RCSB_SEARCH_API, SEQUENCES_DIR
 from utils import api_call_with_retry, create_cached_session
 from database import insert_protein, insert_domains_bulk, delete_domains_by_uniprot
+
+# UniProt accession 형식 (예: P08581)
+ACCESSION_RE = re.compile(
+    r"[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2}")
 
 # ─────────────────────────────────────────────
 # 유전자 별칭(alias) → 표준 이름 매핑 사전
@@ -99,8 +104,13 @@ def search_uniprot(gene_name: str, session=None) -> list[dict]:
     Returns:
         list[dict]: 검색된 UniProt 엔트리 목록 (없으면 빈 리스트)
     """
+    if ACCESSION_RE.fullmatch(gene_name):
+        query = f"accession:{gene_name}"
+    else:
+        safe = re.sub(r'["\\]', "", gene_name)      # 검색 문법으로 해석되지 않도록 따옴표로 묶음
+        query = f'gene_exact:"{safe}" AND organism_id:9606 AND reviewed:true'
     params = {
-        "query": f"gene_exact:{gene_name} AND organism_id:9606 AND reviewed:true",
+        "query": query,
         "format": "json",
         "fields": (
             "accession,gene_names,protein_name,organism_name,"
@@ -393,6 +403,25 @@ def load_sequence_from_file(sequence_path: str) -> str:
     with open(full_path, "r", encoding="utf-8") as f:
         lines = f.read().splitlines()
     return "".join(l for l in lines if not l.startswith(">"))
+
+
+def ensure_sequence(protein: dict) -> str:
+    """단백질 서열을 반환. 파일이 없으면(다른 PC·재배포) UniProt 에서 다시 받아 저장한다."""
+    path = protein.get("sequence_path") or ""
+    seq = load_sequence_from_file(path) if path else ""
+    uid = protein.get("uniprot_id") or ""
+    if seq or not ACCESSION_RE.fullmatch(uid):
+        return seq
+    try:
+        r = requests.get(f"https://rest.uniprot.org/uniprotkb/{uid}.fasta", timeout=10)
+        r.raise_for_status()
+        seq = "".join(l.strip() for l in r.text.splitlines() if not l.startswith(">"))
+    except requests.RequestException as e:
+        print(f"[WARN] 서열 재수집 실패 ({uid}): {e}")
+        return ""
+    if seq:
+        save_sequence_file(uid, protein.get("gene_name"), protein.get("organism"), seq)
+    return seq
 
 
 def fetch_protein(query: str, session=None) -> tuple[dict | None, list[str], str | None]:

@@ -9,8 +9,18 @@ from requests.exceptions import ConnectionError, Timeout
 from config import MAX_RETRIES, REQUEST_TIMEOUT
 
 
+class ApiUnavailable(RuntimeError):
+    """재시도 후에도 응답을 받지 못함 — '데이터 없음'(404)과 구분하기 위한 예외."""
+
+
+def api_call_strict(url: str, params: dict = None, session=None) -> dict | None:
+    """200 → JSON, 404 → None(데이터 없음), 그 외 → ApiUnavailable.
+    장애를 '데이터 없음'으로 저장하면 안 되는 수집 단계에서 사용한다."""
+    return api_call_with_retry(url, params=params, session=session, strict=True)
+
+
 def api_call_with_retry(url: str, params: dict = None, max_retries: int = MAX_RETRIES,
-                        session=None) -> dict | None:
+                        session=None, strict: bool = False) -> dict | None:
     """
     URL에 GET 요청을 보내고 JSON 응답을 반환합니다.
     오류 발생 시 자동으로 재시도합니다.
@@ -84,8 +94,10 @@ def api_call_with_retry(url: str, params: dict = None, max_retries: int = MAX_RE
             print(f"  [WARN] 예외 발생 ({type(e).__name__}) - 재시도 ({attempt + 1}/{max_retries}): {e}")
             time.sleep(3)
 
-    # 모든 재시도 소진 → None 반환
+    # 모든 재시도 소진 → None 반환 (strict 면 예외)
     print(f"  [ERR] 모든 재시도 실패: {url[:80]}")
+    if strict:
+        raise ApiUnavailable(f"외부 서버 응답 없음: {url[:80]}")
     return None
 
 

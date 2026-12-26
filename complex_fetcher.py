@@ -9,7 +9,6 @@
 #   - process_complex(): 올리고당 처리 포함
 
 from __future__ import annotations
-import requests
 import json
 from config import (
     RCSB_NONPOLYMER_ENTITY_API,
@@ -17,12 +16,8 @@ from config import (
     RCSB_BRANCHED_ENTITY_API,
     RCSB_GRAPHQL_API,
 )
-from utils import api_call_with_retry, create_cached_session
-from database import (
-    insert_ligand, delete_ligands_by_structure,
-    insert_partner_protein, insert_partner_chains_bulk, delete_partners_by_structure,
-    insert_oligosaccharide, delete_oligosaccharides_by_structure,
-)
+from utils import api_call_strict, create_cached_session
+from database import replace_complex
 
 # 물 분자 / 버퍼 이온 — 리간드로 저장하지 않음
 EXCLUDE_COMP_IDS = {
@@ -33,6 +28,12 @@ EXCLUDE_COMP_IDS = {
 
 # 의미 있는 리간드로 취급하지 않는 단일 원소 이온
 METAL_IONS = {"MG", "CA", "ZN", "MN", "FE", "CU", "NA", "CL", "SO4", "PO4", "ACT"}
+
+
+def _graphql(query: str) -> dict:
+    """RCSB GraphQL 조회. 장애는 예외로 알린다(빈 값으로 저장되는 것 방지)."""
+    data = api_call_strict(RCSB_GRAPHQL_API, params={"query": query})
+    return (data or {}).get("data") or {}
 
 
 def fetch_chem_comp_info(comp_id: str) -> dict:
@@ -61,34 +62,14 @@ def fetch_chem_comp_info(comp_id: str) -> dict:
       }}
     }}
     """
-    try:
-        resp = requests.get(
-            RCSB_GRAPHQL_API,
-            params={"query": query},
-            timeout=15
-        )
-        if resp.status_code != 200:
-            return {"name": "", "formula": "", "smiles": ""}
-
-        data = resp.json()
-        cc_data = data.get("data", {}).get("chem_comp", {})
-        if not cc_data:
-            return {"name": "", "formula": "", "smiles": ""}
-
-        cc = cc_data.get("chem_comp", {})
-        descriptor = cc_data.get("rcsb_chem_comp_descriptor", {})
-
-        # SMILES_stereo 우선, 없으면 SMILES 사용
-        smiles = descriptor.get("SMILES_stereo") or descriptor.get("SMILES") or ""
-
-        return {
-            "name":    cc.get("name", ""),
-            "formula": cc.get("formula", ""),
-            "smiles":  smiles,
-        }
-    except Exception as e:
-        print(f"[WARN] chem_comp GraphQL 오류 ({comp_id}): {e}")
-        return {"name": "", "formula": "", "smiles": ""}
+    cc_data = (_graphql(query).get("chem_comp") or {})
+    cc = cc_data.get("chem_comp") or {}
+    descriptor = cc_data.get("rcsb_chem_comp_descriptor") or {}
+    return {
+        "name":    cc.get("name") or "",
+        "formula": cc.get("formula") or "",
+        "smiles":  descriptor.get("SMILES_stereo") or descriptor.get("SMILES") or "",
+    }
 
 
 def fetch_ligands_for_structure(pdb_id: str, entry_data: dict, session) -> list[dict]:
@@ -112,7 +93,7 @@ def fetch_ligands_for_structure(pdb_id: str, entry_data: dict, session) -> list[
     ligands = []
     for eid in nonpoly_ids:
         url = f"{RCSB_NONPOLYMER_ENTITY_API}/{pdb_id}/{eid}"
-        data = api_call_with_retry(url, session=session)
+        data = api_call_strict(url, session=session)
         if not data:
             continue
 
@@ -165,7 +146,7 @@ def fetch_partners_for_structure(pdb_id: str, entry_data: dict,
     partners = []
     for eid in polymer_entity_ids:
         url = f"{RCSB_POLYMER_ENTITY_API}/{pdb_id}/{eid}"
-        entity_data = api_call_with_retry(url, session=session)
+        entity_data = api_call_strict(url, session=session)
         if not entity_data:
             continue
 
@@ -248,95 +229,56 @@ def fetch_partners_for_structure(pdb_id: str, entry_data: dict,
     return partners
 
 
-def fetch_branched_linkage(pdb_id: str, branched_auth_chains: set) -> dict:
+def fetch_branched_linkage(pdb_id: str) -> dict:
     """
-    RCSB GraphQL struct_conn에서 branched entity(올리고당)의 단백질 결합 위치를 가져옵니다.
-    conn_type_id='covale' 인 레코드 중 한 쪽이 branched chain인 것을 필터링합니다.
-
-    Parameters:
-        pdb_id (str): PDB ID
-        branched_auth_chains (set): branched entity의 auth_asym_id 집합
+    올리고당 체인이 단백질의 어느 잔기에 붙어 있는지 조회합니다 (RCSB GraphQL).
 
     Returns:
-        dict: {branched_chain_id: {"linked_chain": str, "linked_position": int, "linked_residue": str}}
+        {올리고당 auth 체인: {"linked_chain", "linked_position"(auth 번호), "linked_residue"}}
     """
-    if not branched_auth_chains:
-        return {}
-
-    query = f"""
+    entry = _graphql(f"""
     {{
       entry(entry_id: "{pdb_id}") {{
-        struct_conn {{
-          conn_type_id
-          ptnr1_auth_asym_id
-          ptnr1_auth_seq_id
-          ptnr1_label_comp_id
-          ptnr2_auth_asym_id
-          ptnr2_auth_seq_id
-          ptnr2_label_comp_id
-        }}
+        branched_entities {{ branched_entity_instances {{
+          rcsb_branched_entity_instance_container_identifiers {{ auth_asym_id }}
+          rcsb_branched_struct_conn {{ connect_partner {{ label_asym_id label_comp_id label_seq_id }} }}
+        }} }}
+        polymer_entities {{ polymer_entity_instances {{
+          rcsb_polymer_entity_instance_container_identifiers {{
+            asym_id auth_asym_id auth_to_entity_poly_seq_mapping
+          }}
+        }} }}
       }}
     }}
-    """
-    try:
-        resp = requests.get(
-            RCSB_GRAPHQL_API,
-            params={"query": query},
-            timeout=15
-        )
-        if resp.status_code != 200:
-            return {}
+    """).get("entry") or {}
+    return parse_branched_linkage(entry)
 
-        data = resp.json()
-        conns = (
-            data.get("data", {})
-                .get("entry", {})
-                .get("struct_conn", [])
-            or []
-        )
 
-        result = {}
-        for conn in conns:
-            if conn.get("conn_type_id") != "covale":
-                continue
-
-            chain1 = conn.get("ptnr1_auth_asym_id") or ""
-            chain2 = conn.get("ptnr2_auth_asym_id") or ""
-
-            # 한쪽이 branched chain이고 다른 쪽이 단백질 chain인 경우
-            if chain1 in branched_auth_chains and chain2 not in branched_auth_chains:
-                branched_chain = chain1
-                linked_chain   = chain2
-                linked_pos_raw = conn.get("ptnr2_auth_seq_id")
-                linked_residue = conn.get("ptnr2_label_comp_id", "")
-            elif chain2 in branched_auth_chains and chain1 not in branched_auth_chains:
-                branched_chain = chain2
-                linked_chain   = chain1
-                linked_pos_raw = conn.get("ptnr1_auth_seq_id")
-                linked_residue = conn.get("ptnr1_label_comp_id", "")
-            else:
-                continue
-
-            # 이미 등록된 chain은 첫 번째 결합만 사용
-            if branched_chain in result:
-                continue
-
-            try:
-                linked_position = int(linked_pos_raw) if linked_pos_raw is not None else None
-            except (ValueError, TypeError):
-                linked_position = None
-
-            result[branched_chain] = {
-                "linked_chain":    linked_chain,
-                "linked_position": linked_position,
-                "linked_residue":  linked_residue,
-            }
-
-        return result
-
-    except Exception as e:
-        print(f"[WARN] {pdb_id} struct_conn GraphQL 오류: {e}")
-        return {}
+def parse_branched_linkage(entry: dict) -> dict:
+    polymers = {}
+    for ent in entry.get("polymer_entities") or []:
+        for inst in ent.get("polymer_entity_instances") or []:
+            ids = inst.get("rcsb_polymer_entity_instance_container_identifiers") or {}
+            polymers[ids.get("asym_id")] = ids
+    out: dict = {}
+    for ent in entry.get("branched_entities") or []:
+        for inst in ent.get("branched_entity_instances") or []:
+            chain = (inst.get("rcsb_branched_entity_instance_container_identifiers") or {}).get("auth_asym_id")
+            for conn in inst.get("rcsb_branched_struct_conn") or []:
+                p = conn.get("connect_partner") or {}
+                poly = polymers.get(p.get("label_asym_id"))
+                seq = p.get("label_seq_id")
+                if not poly or not seq or chain in out:   # 당-당 결합은 제외, 첫 단백질 결합만
+                    continue
+                mapping = poly.get("auth_to_entity_poly_seq_mapping") or []
+                auth = mapping[seq - 1] if 0 < seq <= len(mapping) else None
+                digits = "".join(ch for ch in str(auth or "") if ch.isdigit() or ch == "-")
+                out[chain] = {
+                    "linked_chain": poly.get("auth_asym_id"),
+                    "linked_position": int(digits) if digits.lstrip("-").isdigit() else None,
+                    "linked_residue": p.get("label_comp_id"),
+                }
+    return out
 
 
 def fetch_oligosaccharides_for_structure(pdb_id: str, entry_data: dict,
@@ -365,7 +307,7 @@ def fetch_oligosaccharides_for_structure(pdb_id: str, entry_data: dict,
 
     for eid in branched_ids:
         url = f"{RCSB_BRANCHED_ENTITY_API}/{pdb_id}/{eid}"
-        data = api_call_with_retry(url, session=session)
+        data = api_call_strict(url, session=session)
         if not data:
             continue
 
@@ -389,7 +331,7 @@ def fetch_oligosaccharides_for_structure(pdb_id: str, entry_data: dict,
         return []
 
     # 2단계: 한 번의 GraphQL 호출로 모든 branched chain의 결합 위치 수집
-    linkage_map = fetch_branched_linkage(pdb_id, all_branched_chains)
+    linkage_map = fetch_branched_linkage(pdb_id)
 
     # 3단계: 체인 인스턴스별 레코드 생성
     oligos = []
@@ -427,27 +369,11 @@ def process_complex(pdb_id: str, target_uniprot_id: str, entry_data: dict,
     if session is None:
         session = create_cached_session()
 
-    # 기존 데이터 삭제 후 재삽입 (재실행 시 중복 방지)
-    delete_ligands_by_structure(pdb_id)
-    delete_partners_by_structure(pdb_id)
-    delete_oligosaccharides_by_structure(pdb_id)
-
-    # 리간드 수집 + DB 저장
-    ligands = fetch_ligands_for_structure(pdb_id, entry_data, session)
-    for lig in ligands:
-        insert_ligand(lig)
-
-    # 파트너 단백질 수집 + DB 저장
+    # 먼저 전부 받아온 뒤 한 번에 교체한다 — 수집 중 실패하면 예외가 나고 기존 자료는 유지된다.
+    ligands  = fetch_ligands_for_structure(pdb_id, entry_data, session)
     partners = fetch_partners_for_structure(pdb_id, entry_data, target_uniprot_id, session)
-    for partner in partners:
-        chains_list = partner.pop("_chains_list", [])   # 내부 키 분리
-        partner_id  = insert_partner_protein(partner)   # 삽입 후 id 반환
-        insert_partner_chains_bulk(partner_id, chains_list)
-
-    # 올리고당(PTM) 수집 + DB 저장
-    oligos = fetch_oligosaccharides_for_structure(pdb_id, entry_data, session)
-    for oligo in oligos:
-        insert_oligosaccharide(oligo)
+    oligos   = fetch_oligosaccharides_for_structure(pdb_id, entry_data, session)
+    replace_complex(pdb_id, ligands, partners, oligos)
 
     return ligands, partners, oligos
 
@@ -462,7 +388,7 @@ if __name__ == "__main__":
         sys.stdout.reconfigure(encoding='utf-8')
 
     from config import RCSB_ENTRY_API
-    from utils import api_call_with_retry
+    from utils import api_call_strict
 
     TARGET_UNIPROT = "P04626"  # HER2 (ERBB2)
     TEST_PDB_IDS = ["7MN6"]
@@ -475,7 +401,7 @@ if __name__ == "__main__":
 
     for pdb_id in TEST_PDB_IDS:
         print(f"\n[처리] {pdb_id}")
-        entry_data = api_call_with_retry(f"{RCSB_ENTRY_API}/{pdb_id}", session=session)
+        entry_data = api_call_strict(f"{RCSB_ENTRY_API}/{pdb_id}", session=session)
         if not entry_data:
             print(f"  [WARN] {pdb_id} Entry API 응답 없음")
             continue

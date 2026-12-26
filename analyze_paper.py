@@ -107,7 +107,11 @@ class FigureTableEntry:
 
 def extract_from_pdf(pdf_path: str, max_images: int = IMAGE_MAX_COUNT) -> ExtractionResult:
     """PDF에서 텍스트와 이미지를 분리 추출"""
-    import fitz  # PyMuPDF — 실제 PDF 처리 시에만 임포트
+    try:
+        import fitz  # PyMuPDF — 실제 PDF 처리 시에만 임포트
+    except ImportError as e:   # Windows 스마트 앱 컨트롤이 DLL 을 막는 PC 등
+        print(f"[WARN] PyMuPDF 사용 불가({e}) — 글자만 추출합니다(그림 분석 제외)")
+        return _extract_text_only(pdf_path)
     doc = fitz.open(pdf_path)
     result = ExtractionResult(full_text="", metadata={})
 
@@ -150,6 +154,19 @@ def extract_from_pdf(pdf_path: str, max_images: int = IMAGE_MAX_COUNT) -> Extrac
 
     doc.close()
     return result
+
+
+def _extract_text_only(pdf_path: str) -> ExtractionResult:
+    """순수 파이썬(pypdf) 추출 — 글자와 DOI 만. 그림은 렌더링할 수 없어 비워 둔다."""
+    from pypdf import PdfReader
+    reader = PdfReader(pdf_path)
+    pages = [(i, (p.extract_text() or "")) for i, p in enumerate(reader.pages, 1)]
+    text = "\n\n".join(f"[Page {i}]\n{t}" for i, t in pages if t.strip())
+    meta = reader.metadata or {}
+    return ExtractionResult(full_text=text, metadata={
+        "title": str(meta.get("/Title") or ""), "author": str(meta.get("/Author") or ""),
+        "pages": len(reader.pages), "filename": Path(pdf_path).name,
+        "manifest": _build_figure_table_manifest(text), "doi": _extract_doi(text)})
 
 
 def _extract_doi(text: str) -> str:

@@ -4,12 +4,13 @@
 # WT(UniProt) 서열과 PDB 서열을 비교하여 차이를 찾습니다.
 
 from __future__ import annotations
-import os
-import requests
+import re
+from difflib import SequenceMatcher
+
 from config import SIFTS_API, RCSB_POLYMER_ENTITY_API
-from utils import api_call_with_retry, create_cached_session
+from utils import api_call_strict, create_cached_session
 from database import get_protein, get_structure, insert_mutations_bulk
-from uniprot_fetcher import load_sequence_from_file
+from uniprot_fetcher import ensure_sequence
 
 
 def get_sifts_mapping(pdb_id: str, target_uniprot_id: str,
@@ -25,6 +26,7 @@ def get_sifts_mapping(pdb_id: str, target_uniprot_id: str,
     Returns:
         list[dict]: 매핑 세그먼트 목록
                     각 딕셔너리: {
+                        'entity_id': str,   # 이 구간이 속한 PDB entity
                         'pdb_start': int,   # PDB entity 서열 번호 (1-indexed)
                         'pdb_end': int,
                         'unp_start': int,   # UniProt 잔기 번호
@@ -33,7 +35,7 @@ def get_sifts_mapping(pdb_id: str, target_uniprot_id: str,
                     실패 시 빈 리스트
     """
     url = f"{SIFTS_API}/{pdb_id.lower()}"
-    data = api_call_with_retry(url, session=session)
+    data = api_call_strict(url, session=session)
 
     if not data:
         return []
@@ -57,6 +59,7 @@ def get_sifts_mapping(pdb_id: str, target_uniprot_id: str,
         # 매핑 정보가 완전한 경우만 포함
         if None not in (pdb_start, pdb_end, unp_start, unp_end):
             segments.append({
+                "entity_id": str(m.get("entity_id") or ""),
                 "pdb_start": pdb_start,
                 "pdb_end":   pdb_end,
                 "unp_start": unp_start,
@@ -66,27 +69,27 @@ def get_sifts_mapping(pdb_id: str, target_uniprot_id: str,
     return segments
 
 
-def build_pdb_to_unp_map(sifts_segments: list[dict]) -> dict[int, int]:
+def build_pdb_to_unp_map(sifts_segments: list[dict], pdb_sequence: str = "",
+                         wt_sequence: str = "") -> dict[int, int]:
     """
     SIFTS 세그먼트 목록을 {pdb_residue_idx → uniprot_pos} 딕셔너리로 변환합니다.
 
-    Parameters:
-        sifts_segments (list[dict]): get_sifts_mapping() 반환값
-
-    Returns:
-        dict: {pdb_1indexed_pos: uniprot_pos}
+    세그먼트의 PDB 길이와 UniProt 길이가 다르면 안에 결실·삽입이 있다는 뜻이다(예: 3VW8, 7TVD).
+    그대로 한 칸씩 대응시키면 그 뒤가 전부 밀려 가짜 변이가 되므로, 그 구간만 서열을 정렬한다.
     """
-    mapping = {}
+    mapping: dict[int, int] = {}
     for seg in sifts_segments:
-        pdb_start = seg["pdb_start"]
-        unp_start = seg["unp_start"]
-        length    = seg["pdb_end"] - seg["pdb_start"]
-
-        for i in range(length + 1):
-            pdb_pos = pdb_start + i
-            unp_pos = unp_start + i
-            mapping[pdb_pos] = unp_pos
-
+        p0, u0 = seg["pdb_start"], seg["unp_start"]
+        n_pdb, n_unp = seg["pdb_end"] - p0 + 1, seg["unp_end"] - u0 + 1
+        if n_pdb == n_unp or not (pdb_sequence and wt_sequence):
+            mapping.update((p0 + i, u0 + i) for i in range(min(n_pdb, n_unp)))
+            continue
+        blocks = SequenceMatcher(None, pdb_sequence[p0 - 1:p0 - 1 + n_pdb],
+                                 wt_sequence[u0 - 1:u0 - 1 + n_unp], autojunk=False).get_opcodes()
+        for op, a1, a2, b1, b2 in blocks:
+            # equal = 일치, 길이가 같은 replace = 치환 변이. 나머지는 결실/삽입이라 대응 위치가 없다.
+            if op == "equal" or (op == "replace" and a2 - a1 == b2 - b1):
+                mapping.update((p0 + a1 + i, u0 + b1 + i) for i in range(a2 - a1))
     return mapping
 
 
@@ -104,7 +107,7 @@ def get_entity_sequence(pdb_id: str, entity_id: str = "1",
         str: 단일 문자 아미노산 서열 (없으면 빈 문자열)
     """
     url = f"{RCSB_POLYMER_ENTITY_API}/{pdb_id}/{entity_id}"
-    data = api_call_with_retry(url, session=session)
+    data = api_call_strict(url, session=session)
     if not data:
         return ""
 
@@ -117,42 +120,6 @@ def get_entity_sequence(pdb_id: str, entity_id: str = "1",
     return seq.strip().replace("\n", "")
 
 
-def find_target_entity_id(pdb_id: str, target_uniprot_id: str,
-                           session=None) -> str:
-    """
-    PDB 구조에서 타겟 UniProt에 해당하는 entity ID를 찾습니다.
-
-    Returns:
-        str: entity ID (예: '1'), 없으면 '1' (기본값)
-    """
-    from config import RCSB_ENTRY_API
-    entry_url = f"{RCSB_ENTRY_API}/{pdb_id}"
-    entry_data = api_call_with_retry(entry_url, session=session)
-    if not entry_data:
-        return "1"
-
-    polymer_ids = entry_data.get(
-        "rcsb_entry_container_identifiers", {}
-    ).get("polymer_entity_ids", ["1"])
-
-    for eid in polymer_ids:
-        entity_url = f"{RCSB_POLYMER_ENTITY_API}/{pdb_id}/{eid}"
-        entity_data = api_call_with_retry(entity_url, session=session)
-        if not entity_data:
-            continue
-
-        ref_ids = entity_data.get(
-            "rcsb_polymer_entity_container_identifiers", {}
-        ).get("reference_sequence_identifiers", [])
-
-        for ref in ref_ids:
-            if (ref.get("database_name") == "UniProt" and
-                    ref.get("database_accession") == target_uniprot_id):
-                return str(eid)
-
-    return "1"
-
-
 def get_pdbx_mutation(pdb_id: str, entity_id: str, session=None) -> str | None:
     """
     RCSB에서 pdbx_mutation 필드(공식 mutation 기술)를 가져옵니다.
@@ -161,7 +128,7 @@ def get_pdbx_mutation(pdb_id: str, entity_id: str, session=None) -> str | None:
         str: mutation 기술 문자열 (없으면 None)
     """
     url = f"{RCSB_POLYMER_ENTITY_API}/{pdb_id}/{entity_id}"
-    data = api_call_with_retry(url, session=session)
+    data = api_call_strict(url, session=session)
     if not data:
         return None
     return data.get("rcsb_polymer_entity", {}).get("pdbx_mutation")
@@ -224,7 +191,6 @@ def validate_mutation_wt(mutation_code: str, canonical_seq: str) -> bool:
     Returns:
         bool: 일치(또는 비표준 표기로 판정 불가) True / canonical 불일치 False
     """
-    import re
     m = re.match(r'^([A-Z])(\d+)([A-Z])$', (mutation_code or "").strip())
     if not m:
         return True  # 비표준 표기(예: 결실/삽입)는 이 게이트 대상 아님
@@ -244,7 +210,6 @@ def apply_wt_gate(structure_id: str, classified: list[dict],
         if validate_mutation_wt(mut["mutation"], canonical_seq):
             kept.append(mut)
         else:
-            import re
             mm = re.match(r'^([A-Z])(\d+)([A-Z])$', mut["mutation"])
             pos = int(mm.group(2)) if mm else 0
             actual = canonical_seq[pos - 1] if 0 < pos <= len(canonical_seq) else "?"
@@ -272,7 +237,6 @@ def classify_mutations(mutations_found: list[dict],
     # pdbx_mutation 문자열에서 언급된 위치 번호 추출
     engineered_positions = set()
     if pdbx_mutation:
-        import re
         # 숫자 추출 (예: "K1110A" → 1110, "1110A" → 1110)
         positions = re.findall(r'\d+', pdbx_mutation)
         engineered_positions = {int(p) for p in positions}
@@ -286,6 +250,7 @@ def classify_mutations(mutations_found: list[dict],
         )
         classified.append({
             "mutation": mut["mutation"],
+            "position": mut["position"],
             "type":     mutation_type,
         })
 
@@ -322,10 +287,9 @@ def analyze_mutations(structure_id: str, target_uniprot_id: str,
     if not protein_data:
         print(f"[WARN] {structure_id}: WT 서열 없음 (DB에 단백질 정보 없음)")
         return []
-    sequence_path = protein_data.get("sequence_path", "")
-    wt_sequence = load_sequence_from_file(sequence_path) if sequence_path else ""
+    wt_sequence = ensure_sequence(protein_data)
     if not wt_sequence:
-        print(f"[WARN] {structure_id}: WT 서열 없음 (파일 없음: {sequence_path})")
+        print(f"[WARN] {structure_id}: WT 서열 없음")
         return []
 
     # 2. SIFTS 매핑 가져오기
@@ -335,33 +299,27 @@ def analyze_mutations(structure_id: str, target_uniprot_id: str,
         insert_mutations_bulk(structure_id, [])
         return []
 
-    # 3. PDB → UniProt 위치 매핑 딕셔너리 생성
-    pdb_to_unp = build_pdb_to_unp_map(sifts_segments)
+    # 3. entity 별로 따로 서열을 비교한다. 한 단백질이 여러 entity 로 나뉜 구조(예: 22GC)에서
+    #    구간을 합치면 서로 다른 조각의 위치 번호가 섞여 가짜 변이가 수백 개 생긴다.
+    found: dict[str, dict] = {}
+    for entity_id in dict.fromkeys(s["entity_id"] for s in sifts_segments if s["entity_id"]):
+        pdb_sequence = get_entity_sequence(structure_id, entity_id, session)
+        if not pdb_sequence:
+            print(f"[WARN] {structure_id}: entity {entity_id} 서열 없음")
+            continue
+        pdb_to_unp = build_pdb_to_unp_map([s for s in sifts_segments if s["entity_id"] == entity_id],
+                                          pdb_sequence, wt_sequence)
+        raw = compare_sequences(wt_sequence, pdb_sequence, pdb_to_unp)
+        # engineered / natural_variant 분류
+        for m in classify_mutations(raw, get_pdbx_mutation(structure_id, entity_id, session)):
+            found.setdefault(m["mutation"], m)
+    classified = list(found.values())
 
-    # 4. 타겟 entity ID 찾기
-    entity_id = find_target_entity_id(structure_id, target_uniprot_id, session)
-
-    # 5. PDB construct 서열 가져오기
-    pdb_sequence = get_entity_sequence(structure_id, entity_id, session)
-    if not pdb_sequence:
-        print(f"[WARN] {structure_id}: PDB 서열을 가져오지 못함")
-        insert_mutations_bulk(structure_id, [])
-        return []
-
-    # 6. pdbx_mutation 가져오기 (engineered 분류용)
-    pdbx_mutation = get_pdbx_mutation(structure_id, entity_id, session)
-
-    # 7. 서열 비교 → mutation 감지
-    raw_mutations = compare_sequences(wt_sequence, pdb_sequence, pdb_to_unp)
-
-    # 8. engineered / natural_variant 분류
-    classified = classify_mutations(raw_mutations, pdbx_mutation)
-
-    # 8b. WT 게이트: canonical(UniProt) 좌표와 불일치하는 변이는 저장 차단 + 로깅
+    # 4. WT 게이트: canonical(UniProt) 좌표와 불일치하는 변이는 저장 차단 + 로깅
     #     (좌표계 오염/조용한 오매핑 방지 — C3 정합성)
     classified = apply_wt_gate(structure_id, classified, wt_sequence)
 
-    # 9. structure_mutations 테이블에 저장 (모든 position 은 UniProt canonical 좌표)
+    # 5. structure_mutations 테이블에 저장 (모든 position 은 UniProt canonical 좌표)
     insert_mutations_bulk(structure_id, classified)
 
     if classified:

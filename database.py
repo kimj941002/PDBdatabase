@@ -17,7 +17,7 @@ from decimal import Decimal
 
 from sqlalchemy import text, bindparam
 
-from db_config import get_engine
+from db_config import get_engine, read_conn
 
 
 def _jsonable(rows: list) -> list[dict]:
@@ -85,7 +85,7 @@ def insert_protein(data: dict):
 
 
 def get_protein(uniprot_id: str) -> dict | None:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         row = conn.execute(
             text("SELECT * FROM proteins WHERE uniprot_id = :id"),
             {"id": uniprot_id},
@@ -94,14 +94,23 @@ def get_protein(uniprot_id: str) -> dict | None:
 
 
 def get_all_proteins() -> list[dict]:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("SELECT * FROM proteins")).mappings().all()
     return [dict(r) for r in rows]
 
 
+def find_protein_id(names: list[str]) -> str | None:
+    """UniProt ID 또는 유전자명(대문자)으로 이미 수집된 단백질을 찾는다."""
+    stmt = text("SELECT uniprot_id FROM proteins WHERE uniprot_id IN :n OR upper(gene_name) IN :n LIMIT 1"
+                ).bindparams(bindparam("n", expanding=True))
+    with read_conn() as conn:
+        row = conn.execute(stmt, {"n": names}).first()
+    return row[0] if row else None
+
+
 def get_proteins_overview() -> list[dict]:
     """수집 완료된 단백질 목록 + PDB 구조 수 (검색창 최근 목록용)."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT p.uniprot_id, p.gene_name, p.protein_name, p.organism,
                    p.sequence_length,
@@ -140,7 +149,7 @@ def save_last_selected_protein(uniprot_id: str):
 def load_last_selected_protein() -> str | None:
     """마지막으로 선택/검색한 단백질 ID를 DB에서 읽어옵니다."""
     try:
-        with get_engine().connect() as conn:
+        with read_conn() as conn:
             row = conn.execute(
                 text("SELECT value FROM app_state WHERE key = 'last_selected_protein'")
             ).first()
@@ -179,7 +188,7 @@ def insert_domains_bulk(uniprot_id: str, domains: list[dict]):
 
 
 def get_domains_by_uniprot(uniprot_id: str) -> list[dict]:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(
             text("SELECT * FROM protein_domains WHERE uniprot_id = :id"),
             {"id": uniprot_id},
@@ -214,7 +223,6 @@ def insert_structure(data: dict):
                  :crystal_method, :crystal_ph, :crystal_temp, :crystal_details, :space_group,
                  :complex_type, :doi, :deposition_date)
             ON CONFLICT (structure_id) DO UPDATE SET
-                uniprot_id        = EXCLUDED.uniprot_id,
                 source            = EXCLUDED.source,
                 method            = EXCLUDED.method,
                 resolution        = EXCLUDED.resolution,
@@ -231,20 +239,124 @@ def insert_structure(data: dict):
                 complex_type      = EXCLUDED.complex_type,
                 doi               = EXCLUDED.doi,
                 deposition_date   = EXCLUDED.deposition_date
+            -- 두 단백질이 함께 든 구조(예: EGFR-ERBB2)를 나중 수집이 빼앗아 가지 않도록
+            WHERE pdb_structures.uniprot_id = EXCLUDED.uniprot_id
         """), data)
 
 
+def get_structure_owners(structure_ids: list[str]) -> dict[str, str]:
+    """{structure_id: uniprot_id} — 이미 등록된 구조와 그 소속 단백질."""
+    if not structure_ids:
+        return {}
+    stmt = text("SELECT structure_id, uniprot_id FROM pdb_structures WHERE structure_id IN :ids"
+                ).bindparams(bindparam("ids", expanding=True))
+    with read_conn() as conn:
+        return {r[0]: r[1] for r in conn.execute(stmt, {"ids": list(structure_ids)}).all()}
+
+
+# ── 수집 단계 완료 표시 ──
+# 단계가 '성공'했을 때만 시각을 남긴다. NULL 이면 다음 수집 때 다시 시도하므로
+# 중간에 끊긴 수집이 영구 누락으로 굳지 않는다.
+_COLLECT_DDL = """
+ALTER TABLE pdb_structures ADD COLUMN IF NOT EXISTS complex_done_at   TIMESTAMPTZ;
+ALTER TABLE pdb_structures ADD COLUMN IF NOT EXISTS mutations_done_at TIMESTAMPTZ;
+"""
+_collect_schema_ok = False
+
+
+def ensure_collect_schema() -> None:
+    """수집 상태 컬럼 보장(추가만, 멱등). 최초 추가 시 이미 자료가 있는 구조는 완료로 표시한다."""
+    global _collect_schema_ok
+    if _collect_schema_ok:
+        return
+    with get_engine().begin() as conn:
+        n = conn.execute(text(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' "
+            "AND table_name='pdb_structures' AND column_name IN ('complex_done_at','mutations_done_at')"
+        )).scalar()
+        if n < 2:
+            conn.exec_driver_sql(_COLLECT_DDL)
+            conn.execute(text("""
+                UPDATE pdb_structures p SET complex_done_at = now()
+                WHERE complex_done_at IS NULL AND (complex_type = 'apo'
+                   OR EXISTS (SELECT 1 FROM ligands l WHERE l.structure_id = p.structure_id)
+                   OR EXISTS (SELECT 1 FROM partner_proteins x WHERE x.structure_id = p.structure_id))
+                  -- 당 결합 위치가 비어 있는 구조는 다시 수집(과거 조회 필드 오류로 전부 누락됨)
+                  AND NOT EXISTS (SELECT 1 FROM ptm_oligosaccharides o
+                                  WHERE o.structure_id = p.structure_id AND o.linked_position IS NULL)
+            """))
+            conn.execute(text("""
+                UPDATE pdb_structures p SET mutations_done_at = now()
+                WHERE mutations_done_at IS NULL
+                  -- 변이가 50개를 넘는 구조는 위치가 밀려 생긴 가짜로 보고 다시 분석
+                  AND (SELECT count(*) FROM structure_mutations m
+                       WHERE m.structure_id = p.structure_id) BETWEEN 1 AND 50
+            """))
+    _collect_schema_ok = True
+
+
+def get_pending_structures(uniprot_id: str) -> dict[str, list[str]]:
+    """아직 끝나지 않은 단계별 구조 목록 {"complex": [...], "mutations": [...], "klifs": [...]}."""
+    with read_conn() as conn:
+        rows = conn.execute(text("""
+            SELECT p.structure_id, p.complex_done_at IS NULL AS c, p.mutations_done_at IS NULL AS m,
+                   k.structure_id IS NULL AS k
+            FROM pdb_structures p LEFT JOIN klifs_structures k ON k.structure_id = p.structure_id
+            WHERE p.uniprot_id = :uid ORDER BY p.structure_id
+        """), {"uid": uniprot_id}).all()
+    return {"complex": [r[0] for r in rows if r[1]], "mutations": [r[0] for r in rows if r[2]],
+            "klifs": [r[0] for r in rows if r[3]]}
+
+
+def replace_complex(structure_id: str, ligands: list[dict], partners: list[dict], oligos: list[dict]):
+    """리간드·파트너·올리고당을 한 트랜잭션으로 교체 + 완료 표시.
+    도중에 실패하면 기존 자료가 그대로 남는다."""
+    ensure_collect_schema()
+    sid = {"sid": structure_id}
+    with get_engine().begin() as conn:
+        for t in ("ligands", "partner_proteins", "ptm_oligosaccharides"):
+            conn.execute(text(f"DELETE FROM {t} WHERE structure_id = :sid"), sid)
+        if ligands:
+            conn.execute(text("""
+                INSERT INTO ligands (structure_id, ligand_id, ligand_name, formula, smiles, ligand_type)
+                VALUES (:structure_id, :ligand_id, :ligand_name, :formula, :smiles, :ligand_type)
+            """), ligands)
+        for p in partners:
+            pid = conn.execute(text("""
+                INSERT INTO partner_proteins
+                    (structure_id, entity_id, partner_uniprot_id, partner_gene_name,
+                     partner_chain_id, sequence_length, organism,
+                     partner_residue_range, partner_expression_system)
+                VALUES (:structure_id, :entity_id, :partner_uniprot_id, :partner_gene_name,
+                        :partner_chain_id, :sequence_length, :organism,
+                        :partner_residue_range, :partner_expression_system)
+                RETURNING id
+            """), {k: v for k, v in p.items() if not k.startswith("_")}).scalar()
+            chains = [{"pid": pid, "c": c} for c in p.get("_chains_list") or []]
+            if chains:
+                conn.execute(text("INSERT INTO partner_protein_chains (partner_id, chain_id) "
+                                  "VALUES (:pid, :c)"), chains)
+        if oligos:
+            conn.execute(text("""
+                INSERT INTO ptm_oligosaccharides
+                    (structure_id, entity_id, name, chain_id, linked_chain, linked_position, linked_residue)
+                VALUES (:structure_id, :entity_id, :name, :chain_id,
+                        :linked_chain, :linked_position, :linked_residue)
+            """), oligos)
+        conn.execute(text("UPDATE pdb_structures SET complex_done_at = now() WHERE structure_id = :sid"), sid)
+
+
 def get_structures_by_uniprot(uniprot_id: str) -> list[dict]:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(
-            text("SELECT * FROM pdb_structures WHERE uniprot_id = :id"),
+            text("SELECT * FROM pdb_structures WHERE uniprot_id = :id ORDER BY structure_id"),
             {"id": uniprot_id},
         ).mappings().all()
     return [dict(r) for r in rows]
 
 
 def get_structure(structure_id: str) -> dict | None:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         row = conn.execute(
             text("SELECT * FROM pdb_structures WHERE structure_id = :id"),
             {"id": structure_id},
@@ -269,6 +381,7 @@ def insert_mutations_bulk(structure_id: str, mutations: list[dict]):
     mutations: [{"mutation": "K1110A", "position": 1110, "type": "engineered"}, ...]
     기존 데이터는 먼저 삭제 후 삽입합니다.
     """
+    ensure_collect_schema()
     with get_engine().begin() as conn:
         conn.execute(
             text("DELETE FROM structure_mutations WHERE structure_id = :sid"),
@@ -284,12 +397,19 @@ def insert_mutations_bulk(structure_id: str, mutations: list[dict]):
                 INSERT INTO structure_mutations (structure_id, mutation, position, mutation_type)
                 VALUES (:sid, :mutation, :position, :mutation_type)
             """), params)
+        conn.execute(text("UPDATE pdb_structures SET mutations_done_at = now() WHERE structure_id = :sid"),
+                     {"sid": structure_id})
+
+
+# 과거 수집분은 position 이 비어 있다(위치값 누락 버그) → 'K1110A' 표기에서 위치를 읽어 보완
+_MUT_POS = "COALESCE(position, CAST(substring(mutation from '^[A-Z]([0-9]+)[A-Z]$') AS INTEGER))"
 
 
 def get_mutations_by_structure(structure_id: str) -> list[dict]:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(
-            text("SELECT * FROM structure_mutations WHERE structure_id = :sid"),
+            text(f"SELECT id, structure_id, mutation, {_MUT_POS} AS position, mutation_type "
+                 "FROM structure_mutations WHERE structure_id = :sid ORDER BY 4, id"),
             {"sid": structure_id},
         ).mappings().all()
     return [dict(r) for r in rows]
@@ -305,7 +425,7 @@ def get_mutations_bulk(structure_ids: list[str]) -> dict[str, list[dict]]:
     stmt = text(
         "SELECT * FROM structure_mutations WHERE structure_id IN :ids"
     ).bindparams(bindparam("ids", expanding=True))
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(stmt, {"ids": list(structure_ids)}).mappings().all()
     result: dict[str, list[dict]] = {}
     for r in rows:
@@ -337,7 +457,7 @@ def insert_ligand(data: dict):
 
 
 def get_ligands_by_structure(structure_id: str) -> list[dict]:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(
             text("SELECT * FROM ligands WHERE structure_id = :sid"),
             {"sid": structure_id},
@@ -381,7 +501,7 @@ def insert_partner_protein(data: dict) -> int:
 
 
 def get_partners_by_structure(structure_id: str) -> list[dict]:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(
             text("SELECT * FROM partner_proteins WHERE structure_id = :sid"),
             {"sid": structure_id},
@@ -415,7 +535,7 @@ def insert_partner_chains_bulk(partner_id: int, chains: list[str]):
 
 
 def get_chains_by_partner(partner_id: int) -> list[str]:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(
             text("SELECT chain_id FROM partner_protein_chains WHERE partner_id = :pid"),
             {"pid": partner_id},
@@ -428,7 +548,7 @@ def get_all_chains_by_structure(structure_id: str) -> dict[int, list[str]]:
     structure_id에 속한 모든 partner의 chain 목록을 한 번에 반환합니다.
     Returns: {partner_id: [chain_id, ...], ...}
     """
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT ppc.partner_id, ppc.chain_id
             FROM partner_protein_chains ppc
@@ -459,7 +579,7 @@ def insert_oligosaccharide(data: dict):
 
 
 def get_oligosaccharides_by_structure(structure_id: str) -> list[dict]:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(
             text("SELECT * FROM ptm_oligosaccharides WHERE structure_id = :sid"),
             {"sid": structure_id},
@@ -479,12 +599,14 @@ def delete_oligosaccharides_by_structure(structure_id: str):
 # 9. klifs_structures CRUD
 # ═══════════════════════════════════════════
 
-def insert_klifs_structure(data: dict):
+def insert_klifs_structures_bulk(rows: list[dict]):
     """
-    data 키: structure_id, dfg, ac_helix
+    rows 각 항목 키: structure_id, dfg, ac_helix
     DFG 형태와 αC Helix 형태만 저장합니다.
     이미 존재하는 경우 NULL이 아닌 값만 덮어씁니다 (기존 데이터 보호).
     """
+    if not rows:
+        return
     with get_engine().begin() as conn:
         conn.execute(text("""
             INSERT INTO klifs_structures (structure_id, dfg, ac_helix)
@@ -492,11 +614,11 @@ def insert_klifs_structure(data: dict):
             ON CONFLICT (structure_id) DO UPDATE SET
                 dfg      = COALESCE(EXCLUDED.dfg,      klifs_structures.dfg),
                 ac_helix = COALESCE(EXCLUDED.ac_helix, klifs_structures.ac_helix)
-        """), data)
+        """), rows)
 
 
 def get_klifs_by_structure(structure_id: str) -> dict | None:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         row = conn.execute(
             text("SELECT * FROM klifs_structures WHERE structure_id = :sid"),
             {"sid": structure_id},
@@ -511,7 +633,7 @@ def get_klifs_bulk(structure_ids: list[str]) -> dict[str, dict]:
     stmt = text(
         "SELECT * FROM klifs_structures WHERE structure_id IN :ids"
     ).bindparams(bindparam("ids", expanding=True))
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(stmt, {"ids": list(structure_ids)}).mappings().all()
     return {r["structure_id"]: dict(r) for r in rows}
 
@@ -545,7 +667,7 @@ def upsert_paper_analysis(data: dict):
 
 def get_paper_analysis(structure_id: str) -> dict | None:
     # pdf_bytes(대용량)는 제외하고 조회
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         row = conn.execute(
             text("SELECT structure_id, status, raw_text, structured, analyzed_at, pdf_name "
                  "FROM paper_analysis WHERE structure_id = :sid"),
@@ -582,7 +704,7 @@ def save_paper_storage(structure_id: str, storage_path: str, pdf_name: str):
 
 def get_paper_pdf(structure_id: str) -> tuple[bytes | None, str | None]:
     """저장된 PDF 원본(바이트, 파일명) 반환. pdf_bytes 없으면 Storage 에서 다운로드."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         row = conn.execute(
             text("SELECT pdf_bytes, pdf_name, pdf_storage_path "
                  "FROM paper_analysis WHERE structure_id = :sid"),
@@ -606,7 +728,7 @@ def get_paper_pdf(structure_id: str) -> tuple[bytes | None, str | None]:
 
 def get_paper_storage_path(structure_id: str) -> str | None:
     """DOI 공유 포함 이 구조(또는 형제)의 Storage 경로 (열람 링크용)."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         row = conn.execute(
             text("SELECT pdf_storage_path FROM paper_analysis WHERE structure_id = :sid"),
             {"sid": structure_id},
@@ -617,16 +739,10 @@ def get_paper_storage_path(structure_id: str) -> str | None:
 # ── DOI 공유: 같은 논문(DOI)을 공유하는 구조끼리 업로드·분석 결과를 공유 ──
 def _doi_group(conn, structure_id: str) -> list[str]:
     """이 구조와 같은 DOI 를 가진 구조 id 목록 (자기 포함). DOI 없으면 [자기]만."""
-    row = conn.execute(
-        text("SELECT doi FROM pdb_structures WHERE structure_id = :s"),
-        {"s": structure_id},
-    ).first()
-    doi = ((row[0] if row else None) or "").strip()
-    if not doi:
-        return [structure_id]
-    sids = [r[0] for r in conn.execute(
-        text("SELECT structure_id FROM pdb_structures WHERE doi = :d"), {"d": doi}
-    ).all()]
+    sids = [r[0] for r in conn.execute(text("""
+        SELECT b.structure_id FROM pdb_structures a JOIN pdb_structures b ON b.doi = a.doi
+        WHERE a.structure_id = :s AND trim(a.doi) <> ''
+    """), {"s": structure_id}).all()]
     return sids or [structure_id]
 
 
@@ -635,7 +751,7 @@ def get_paper_analysis_shared(structure_id: str) -> dict | None:
 
     반환: {structured, pdf_name, has_pdf, status, pdf_owner} (구조화·PDF 는 형제 중 보유분 사용).
     """
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         sids = _doi_group(conn, structure_id)
         q_struct = text(
             "SELECT structure_id, structured, status FROM paper_analysis "
@@ -665,7 +781,7 @@ def get_paper_analysis_shared(structure_id: str) -> dict | None:
 
 def get_paper_pdf_shared(structure_id: str) -> tuple[bytes | None, str | None]:
     """DOI 공유 PDF 조회 — 형제 구조 중 PDF 보유분의 바이트(레거시 또는 Storage) 반환."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         sids = _doi_group(conn, structure_id)
         q = text(
             "SELECT pdf_bytes, pdf_name, pdf_storage_path FROM paper_analysis "
@@ -837,21 +953,23 @@ def upsert_bioactivities_bulk(records: list[dict]):
 
 def get_all_mutations_by_uniprot(uniprot_id: str) -> list[dict]:
     """UniProt 단백질 전체 구조에 걸쳐 고유 변이 목록 반환 (mutations track 용)."""
-    with get_engine().connect() as conn:
-        rows = conn.execute(text("""
-            SELECT DISTINCT sm.mutation, sm.position, sm.mutation_type
-            FROM structure_mutations sm
-            JOIN pdb_structures ps ON sm.structure_id = ps.structure_id
-            WHERE ps.uniprot_id = :uid
-              AND sm.position IS NOT NULL
-            ORDER BY sm.position, sm.mutation
+    with read_conn() as conn:
+        rows = conn.execute(text(f"""
+            SELECT * FROM (
+                SELECT DISTINCT sm.mutation, {_MUT_POS} AS position, sm.mutation_type
+                FROM structure_mutations sm
+                JOIN pdb_structures ps ON sm.structure_id = ps.structure_id
+                WHERE ps.uniprot_id = :uid
+            ) x
+            WHERE position IS NOT NULL
+            ORDER BY position, mutation
         """), {"uid": uniprot_id}).mappings().all()
     return [dict(r) for r in rows]
 
 
 def get_drug_table_by_uniprot(uniprot_id: str) -> list[dict]:
     """compound_activity_summary 뷰에서 약물 테이블 데이터 반환."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT chembl_id, pref_name, max_phase,
                    ROUND(median_pchembl::numeric, 2) AS median_pchembl,
@@ -869,7 +987,7 @@ def get_drug_table_with_links(uniprot_id: str) -> list[dict]:
 
     compound_activity_summary 에 ligand_chembl_map↔ligands 경유 구조 카운트를 붙인다.
     """
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT s.chembl_id, s.pref_name, s.max_phase,
                    ROUND(s.median_pchembl::numeric, 2) AS median_pchembl,
@@ -899,7 +1017,7 @@ def get_clinical_drugs_by_uniprot(uniprot_id: str, drugs_only: bool = True) -> l
     각 행: chembl_id, drug_name, max_phase, clinical_status, molecule_type, n_pdb.
     """
     where = "WHERE (c.max_phase IS NOT NULL OR pc.n_pdb > 0)" if drugs_only else "WHERE TRUE"
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text(f"""
             SELECT c.chembl_id,
                    COALESCE(NULLIF(c.pref_name, ''), c.chembl_id) AS drug_name,
@@ -925,7 +1043,7 @@ def get_clinical_drugs_by_uniprot(uniprot_id: str, drugs_only: bool = True) -> l
 
 def get_structures_for_drug(chembl_id: str, uniprot_id: str) -> list[dict]:
     """이 약물의 결합 PDB 구조 + KLIFS 기반 inhibitor type (요청 2·3)."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT DISTINCT l.structure_id, m.ligand_id, ps.resolution, ps.method,
                    k.dfg, k.ac_helix
@@ -941,7 +1059,7 @@ def get_structures_for_drug(chembl_id: str, uniprot_id: str) -> list[dict]:
 
 def get_drugs_for_structure(structure_id: str) -> list[dict]:
     """이 PDB 구조의 결합 리간드 중 ChEMBL 약물로 매핑된 것 + 임상단계."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT DISTINCT m.ligand_id, m.chembl_id, c.pref_name, c.max_phase
             FROM ligands l
@@ -955,7 +1073,7 @@ def get_drugs_for_structure(structure_id: str) -> list[dict]:
 
 def get_drug_trials(chembl_id: str) -> list[dict]:
     """약물의 임상시험 목록 (ClinicalTrials.gov)."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT nct_id, title, phase, overall_status, conditions, why_stopped, start_date
             FROM clinical_trials WHERE chembl_id = :cid
@@ -966,7 +1084,7 @@ def get_drug_trials(chembl_id: str) -> list[dict]:
 
 def get_drug_detail(chembl_id: str, uniprot_id: str) -> dict:
     """약물 1개의 상세 — 임상단계·진행상황·분자타입 + 임상시험(CT.gov)."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         comp = conn.execute(text(
             "SELECT chembl_id, pref_name, max_phase, clinical_status, molecule_type "
             "FROM compounds WHERE chembl_id = :cid"
@@ -1011,7 +1129,7 @@ def update_compound_clinical_status(chembl_id: str, status: str):
 
 def get_clinical_drug_names(uniprot_id: str) -> list[dict]:
     """CT.gov 수집 대상 — 이 단백질의 임상 약물(이름 있는 것) 목록."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT DISTINCT c.chembl_id, c.pref_name, c.max_phase
             FROM compounds c
@@ -1026,7 +1144,7 @@ def delete_paper(structure_id: str) -> dict:
     """이 PDB 의 업로드 논문 삭제 — paper_analysis PDF(bytes/storage/name/structured) 초기화 +
     Storage 객체 제거 + papers 행 삭제. (요청: 기존 업로드 논문도 삭제 가능)"""
     removed_storage = None
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         row = conn.execute(text(
             "SELECT pdf_storage_path FROM paper_analysis WHERE structure_id = :sid"
         ), {"sid": structure_id}).first()
@@ -1054,7 +1172,7 @@ def get_papers_unified(uniprot_id: str) -> list[dict]:
     각 항목: key, title, doi, doi_url, structure_ids(list), primary_sid,
              has_structured, has_pdf, source, n_pdb.
     """
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         prows = conn.execute(text("""
             SELECT p.structure_id, p.title, ps.doi AS doi, p.authors
             FROM papers p JOIN pdb_structures ps ON p.structure_id = ps.structure_id
@@ -1109,7 +1227,7 @@ def get_papers_unified(uniprot_id: str) -> list[dict]:
 
     # DOI 그룹은 논문분석 유무와 무관하게 같은 DOI 의 모든 PDB 를 포함시킨다
     # (같은 논문 = 그 논문의 모든 구조. 한 곳에 업로드하면 전부 공유됨).
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         dois = [g["doi"] for g in groups.values() if g["doi"]]
         doi_map: dict[str, list[str]] = {}
         if dois:
@@ -1135,7 +1253,7 @@ def get_papers_unified(uniprot_id: str) -> list[dict]:
 
 def get_paper_by_structure(structure_id: str) -> dict | None:
     """papers 테이블에서 이 PDB(또는 같은 DOI 형제)의 전체 분석 논문 1건 (제목·분석본문)."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         sids = _doi_group(conn, structure_id)
         q = text("""
             SELECT paper_id, title, doi, authors, analysis_md
@@ -1193,7 +1311,7 @@ def get_papers_by_uniprot(uniprot_id: str) -> list[dict]:
 
     papers 테이블(전체 분석)과 paper_analysis(PDB별 구조화 분석)를 함께 본다.
     """
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         # papers: structure_id 가 이 단백질의 구조인 것
         rows = conn.execute(text("""
             SELECT p.paper_id, p.title, p.doi, p.authors, p.structure_id,
@@ -1224,7 +1342,7 @@ def get_papers_by_uniprot(uniprot_id: str) -> list[dict]:
 # ─────────────────────────────────────────────
 if __name__ == "__main__":
     init_database()
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         tables = conn.execute(text(
             "SELECT table_name FROM information_schema.tables "
             "WHERE table_schema = 'public' ORDER BY table_name"

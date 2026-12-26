@@ -5,8 +5,10 @@ Protein Construct Builder — cMET 중심 구조 탐색 앱 (Reflex 0.9.6)
 DB 접근은 database.py·collect.py 의 서비스 함수만 호출.
 """
 import asyncio
+import json as _json
 import os
 import sys
+from types import SimpleNamespace
 
 # repo 루트(서비스 계층 모듈 위치)를 import 경로에 추가
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -16,7 +18,7 @@ import reflex as rx
 from .ag_grid_wrap import ag_grid
 
 from database import (
-    get_all_proteins,
+    find_protein_id,
     get_proteins_overview,
     get_protein,
     get_structures_by_uniprot,
@@ -30,11 +32,8 @@ from database import (
     get_oligosaccharides_by_structure,
     get_klifs_by_structure,
     get_klifs_bulk,
-    get_paper_analysis,
     get_paper_analysis_shared,
     upsert_paper_conditions,
-    get_paper_pdf,
-    get_paper_storage_path,
     save_paper_storage,
     get_paper_pdf_shared,
     get_all_mutations_by_uniprot,
@@ -45,7 +44,9 @@ from database import (
     get_papers_unified,
     get_paper_by_structure,
 )
-from uniprot_fetcher import load_sequence_from_file
+from db_config import is_connection_error, shared_read
+from uniprot_fetcher import ensure_sequence, normalize_gene_name
+from access_gate import protect, required_password
 from collect import collect_protein
 import playground_db as pgdb
 import playground_llm as pgllm
@@ -54,37 +55,26 @@ import playground_llm as pgllm
 def _warm_db():
     """백엔드 시작 시 DB 풀 연결을 미리 데워 첫 조회(수집목록)의 콜드스타트 지연을 없앤다."""
     try:
-        from db_config import get_engine
+        from db_config import read_conn
         from sqlalchemy import text as _t
-        with get_engine().connect() as _c:
+        with read_conn() as _c:
             _c.execute(_t("SELECT 1"))
     except Exception:
         pass
 
 
 def _keep_warm():
-    """Reflex Cloud(fly.io) 무료 티어는 유휴 시 백엔드 머신을 자동 중지한다 → 재접속 시
-    콜드스타트로 'Cannot connect: timeout' + 리스트/검색 실패. **배포 환경에서만** 자기 공개
-    URL(/ping)을 40초마다 호출해 트래픽을 유지 → 머신이 안 꺼지게 한다. 로컬에선 실행 안 함.
-
-    (검증: 계속 두드리면 websocket 20/20 성공 = 워밍업 상태에선 완벽 안정. 문제는 유휴 자동중지뿐.)
-    """
-    import os
-    try:
-        from db_config import _SECRETS_FILE
-        if _SECRETS_FILE.exists():
-            return  # 로컬(secrets.toml 존재) — keep-warm 불필요
-    except Exception:
-        pass
-    # 백엔드 공개 호스트명 = fly app 이름( = Reflex Cloud app id, 배포 간 고정)
-    app = os.environ.get("FLY_APP_NAME") or "0c8f687b-763d-4b78-83c0-08488c7db4e0"
-    url = f"https://{app}.fly.dev/ping"
+    """유휴 시 서버를 끄는 무료 호스팅(Reflex Cloud/fly.io)용: 자기 공개 URL 을 주기적으로 호출한다.
+    그 환경(FLY_APP_NAME 존재)에서만 동작하고, 내 PC 실행에서는 아무 일도 하지 않는다."""
+    app = os.environ.get("FLY_APP_NAME")
+    if not app:
+        return
     import time
     import urllib.request
     while True:
         time.sleep(40)
         try:
-            urllib.request.urlopen(url, timeout=10).read()
+            urllib.request.urlopen(f"https://{app}.fly.dev/ping", timeout=10).read()
         except Exception:
             pass
 
@@ -179,6 +169,332 @@ def _materialize_pdf(sid: str, data: bytes | None = None) -> None:
 
 
 # ═══════════════════════════════════════════
+# 화면 데이터 조립 — DB 조회는 전부 여기(작업 스레드)에서 하고, State 에는 결과 dict 만 적용한다.
+# Reflex 는 핸들러를 이벤트 루프에서 실행하므로 핸들러 안에서 DB 를 직접 부르면
+# 모든 접속자의 화면과 websocket 이 그동안 멈춘다.
+# ═══════════════════════════════════════════
+_PG_CLOSED = {
+    "active_pg_id": 0, "pg_name": "", "pg_parent_id": 0, "pg_messages": [], "pg_digest": "",
+    "pg_digest_updated": "", "pg_papers": [], "pg_input": "", "pg_show_raw": False, "pg_status": "",
+}
+
+
+def _friendly_error(e: Exception) -> str:
+    """사용자에게 보여줄 오류 문구. 접속 정보가 섞일 수 있는 원문은 서버 로그에만 남긴다."""
+    print(f"[ERROR] {type(e).__name__}: {str(e)[:500]}")
+    if isinstance(e, LookupError):
+        return str(e.args[0]) if e.args else "데이터를 찾을 수 없습니다."
+    if is_connection_error(e):
+        return ("데이터베이스에 연결할 수 없습니다. 잠시 후 다시 시도하세요. 계속되면 Supabase 대시보드에서 "
+                "프로젝트가 정지(Paused)됐는지 확인하세요.")
+    return f"처리 중 오류가 발생했습니다 ({type(e).__name__}). 다시 시도하세요."
+
+
+def _optional(fn, default):
+    """부가 정보 조회 — 쿼리 오류면 기본값, 연결 장애면 그대로 알린다(빈 화면으로 위장하지 않음)."""
+    try:
+        return fn()
+    except Exception as e:
+        if is_connection_error(e):
+            raise
+        print(f"[WARN] 부가 정보 조회 실패: {type(e).__name__}: {str(e)[:200]}")
+        return default
+
+
+def _protein_view(uid: str, drugs_only: bool) -> dict:
+    """단백질 화면(헤더·도메인·서열·구조 표·약물·논문·Playground) 데이터."""
+    with shared_read():
+        return _build_protein(uid, drugs_only)
+
+
+def _detail_view(sid: str) -> dict:
+    """PDB 세부 패널 데이터."""
+    with shared_read():
+        return _build_detail(sid)
+
+
+def _build_protein(uid: str, drugs_only: bool) -> dict:
+    v = SimpleNamespace()
+    p = get_protein(uid)
+    if not p:
+        raise LookupError(f"{uid} 단백질이 DB 에 없습니다.")
+    v.selected_uid = uid
+    v.gene_name = p.get("gene_name") or ""
+    v.organism = p.get("organism") or ""
+    seq_len = p.get("sequence_length") or 0
+    v.seq_length = seq_len
+
+    # 도메인 트랙 (위치% 미리 계산)
+    doms = get_domains_by_uniprot(uid)
+    out = []
+    for i, d in enumerate(doms):
+        start = d.get("start_pos") or 0
+        end = d.get("end_pos") or seq_len or 1
+        denom = seq_len or end or 1
+        left = max(0.0, (start - 1) / denom * 100)
+        width = max(0.8, (end - start + 1) / denom * 100)
+        nm = d.get("name") or "domain"
+        out.append({
+            "name": nm,
+            "range": f"{start}-{end}",
+            "label": f"{nm} ({start}-{end})",
+            "left": f"{left:.2f}%", "width": f"{width:.2f}%",
+            "color": _DOMAIN_COLORS[i % len(_DOMAIN_COLORS)],
+        })
+    v.domains = out
+
+    # 시퀀스 (UniProt 형식)
+    seq = ensure_sequence(p)
+    v.sequence_fmt = _format_sequence(seq)
+
+    denom = seq_len or 1390
+    # 도메인 세그먼트(배경 컨텍스트) — 모든 구조 행에 공통 첨부 (그리드 커버리지 셀 배경)
+    dom_segs = [{"left": d["left"], "width": d["width"],
+                 "color": d["color"], "label": d["label"]} for d in out]
+
+    # 구조 표 (+ KLIFS: DFG/αC/추정 타입 + 행 내 UniProt 커버리지 막대)
+    import re as _re
+    structs = get_structures_by_uniprot(uid)
+    sids = [s["structure_id"] for s in structs]
+    mut_map = get_mutations_bulk(sids)
+    klifs_map = get_klifs_bulk(sids)
+    for s in structs:
+        muts = mut_map.get(s["structure_id"], [])
+        s["mutations_str"] = "; ".join(m["mutation"] for m in muts) if muts else "-"
+        k = klifs_map.get(s["structure_id"]) or {}
+        s["dfg"] = k.get("dfg") or "-"
+        s["ac_helix"] = k.get("ac_helix") or "-"
+        s["inhibitor_type"] = _inhibitor_type(k.get("dfg"), k.get("ac_helix"))
+        # 행 내 커버리지 막대 좌표 (residue_range → %)
+        s["dom_segs"] = dom_segs
+        s["cov_left"] = ""
+        s["cov_width"] = ""
+        rng = (s.get("residue_range") or "").strip()
+        if rng and rng not in ("-", "None"):
+            nums = _re.findall(r"\d+", rng)
+            if len(nums) >= 2:
+                start, end = int(nums[-2]), int(nums[-1])
+                if end >= start:
+                    cstart = min(max(start, 1), denom)
+                    cend = min(max(end, 1), denom)
+                    cl = (cstart - 1) / denom * 100
+                    cw = max(0.4, (cend - cstart + 1) / denom * 100)
+                    if cl + cw > 100:
+                        cw = 100 - cl
+                    s["cov_left"] = f"{cl:.2f}%"
+                    s["cov_width"] = f"{cw:.2f}%"
+    v.structures = structs
+
+    # 변이 트랙 — protein 전체 고유 변이 위치
+    all_muts = get_all_mutations_by_uniprot(uid)
+    seen_keys: set = set()
+    track_items = []
+    for m in all_muts:
+        pos = m.get("position")
+        if not pos:
+            continue
+        key = (pos, m.get("mutation", ""))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        cpos = min(max(pos, 1), denom)   # 범위 밖 좌표 클램프
+        left = (cpos - 1) / denom * 100
+        track_items.append({
+            "left": f"{left:.2f}%",
+            "color": "#6b7cff",   # 단일 색상 (category 데이터 미구현)
+            "mutation": m.get("mutation", ""),
+            "position": str(pos),
+            "label": f"{m.get('mutation', '')} @ {pos}",
+        })
+    v.mutation_track_items = track_items
+
+    # 눈금: 적응형 간격 (단백질 길이에 맞춰 ~7개 구획)
+    ticks = []
+    step = max(50, round(denom / 7 / 50) * 50)
+    pos = 1
+    while pos <= denom:
+        ticks.append({"left": f"{(pos - 1) / denom * 100:.2f}%", "label": str(pos)})
+        pos += step
+    v.ruler_ticks = ticks
+
+    # 약물 테이블 (임상단계 + 결합 PDB 중심 — 데이터 없으면 빈 리스트)
+    v.drug_rows = _optional(lambda: get_clinical_drugs_by_uniprot(uid, drugs_only), [])
+    # 약물 상세 초기화
+    v.selected_drug_id = ""
+    v.drug_detail = {}
+    v.drug_trials = []
+    v.drug_structures = []
+    v.drug_summary_ai = ""
+
+    # 논문 (papers + paper_analysis 병합 단일 목록)
+    v.paper_list = _optional(lambda: get_papers_unified(uid), [])
+
+    # 문헌 Playground 목록 + 열린 Playground 초기화
+    v.playgrounds = _optional(lambda: pgdb.list_playgrounds(uid), [])
+    vars(v).update(_PG_CLOSED)
+
+    # 세부 패널 초기화
+    v.detail_sid = ""
+    v.detail = {}
+    return vars(v)
+
+
+def _build_detail(sid: str) -> dict:
+    v = SimpleNamespace()
+    v.detail_sid = sid
+    v.detail = get_structure(sid) or {}
+    v.detail_mutations = get_mutations_by_structure(sid)
+    ligs = get_ligands_by_structure(sid)
+    for l in ligs:  # 리간드 2D 구조 이미지 URL (RCSB CCD depiction)
+        lid = (l.get("ligand_id") or "").strip()
+        l["ligand_id"] = lid
+        l["ligand_name"] = l.get("ligand_name") or ""
+        l["img_url"] = (f"https://cdn.rcsb.org/images/ccd/labeled/{lid[0].upper()}/{lid}.svg"
+                        if lid else "")
+        l["rcsb_url"] = (f"https://www.rcsb.org/ligand/{lid}" if lid else "")
+    v.detail_ligands = ligs
+    partners = get_partners_by_structure(sid)
+    chains_map = get_all_chains_by_structure(sid)
+    for pp in partners:
+        pp["chains_str"] = ", ".join(chains_map.get(pp["id"], [])) or (pp.get("partner_chain_id") or "-")
+    v.detail_partners = partners
+    v.detail_oligos = get_oligosaccharides_by_structure(sid)
+    k = get_klifs_by_structure(sid)
+    if k and (k.get("dfg") or k.get("ac_helix")):
+        v.detail_klifs_str = f"DFG: {k.get('dfg') or '-'} / αC-helix: {k.get('ac_helix') or '-'}"
+    else:
+        v.detail_klifs_str = ""
+    # 기존 구조화 분석 (DOI 공유 — 같은 논문 형제 구조의 분석도 반영)
+    pa = get_paper_analysis_shared(sid)
+    if pa and pa.get("structured"):
+        v.pdb_conditions = pa["structured"]
+        v.has_conditions = True
+    else:
+        v.pdb_conditions = {}
+        v.has_conditions = False
+    # papers 테이블에만 있는 전체 분석 논문(과거 유실분): PDF 없이도 구조화 가능하게
+    fp = get_paper_by_structure(sid)
+    if fp and (fp.get("analysis_md") or "").strip():
+        v.has_full_paper = True
+        v.full_paper_title = fp.get("title") or "(제목 없음)"
+        v._full_paper_text = fp.get("analysis_md") or ""
+    else:
+        v.has_full_paper = False
+        v.full_paper_title = ""
+        v._full_paper_text = ""
+    # 업로드 상태 초기화 + 이 PDB(또는 같은 DOI 형제)에 저장된 PDF 반영
+    stored_name = (pa or {}).get("pdf_name") or ""
+    v.uploaded_name = stored_name
+    v.has_pdf = bool(stored_name)
+    # ★렉 방지: Storage 서명 URL 생성(네트워크)은 여기서 안 함 — '열기' 클릭 시 on-demand.
+    #  Storage 여부만 표시해 열기 방식을 결정.
+    v.has_storage_pdf = bool((pa or {}).get("pdf_storage_path"))
+    v.uploaded_pdf_path = ""
+    v.uploading = False
+    v.cond_status = ""
+    # 이 PDB 에 결합한 약물(ChEMBL 매핑) — 구조↔약물 연결
+    drugs = _optional(lambda: get_drugs_for_structure(sid), [])
+    for d in drugs:
+        d["pref_name"] = d.get("pref_name") or d.get("chembl_id") or ""
+        d["phase_label"] = _phase_label(d.get("max_phase"))
+        d["median_pchembl"] = d.get("median_pchembl")
+        d["chembl_url"] = ("https://www.ebi.ac.uk/chembl/compound_report_card/"
+                           + (d.get("chembl_id") or ""))
+    v.detail_drugs = drugs
+    return vars(v)
+
+
+def _drug_view(cid: str, uid: str) -> dict:
+    """약물 상세(임상단계·임상시험·결합 PDB) 데이터."""
+    with shared_read():
+        det = get_drug_detail(cid, uid)
+        structs = get_structures_for_drug(cid, uid)
+    comp = det.get("compound") or {}
+    comp["drug_name"] = comp.get("pref_name") or cid
+    comp["phase_label"] = _phase_label(comp.get("max_phase"))
+    comp["clinical_status"] = comp.get("clinical_status") or "-"
+    comp["molecule_type"] = comp.get("molecule_type") or "—"
+    trials = det.get("trials") or []
+    for t in trials:
+        t["title"] = (t.get("title") or "")[:110]
+        t["phase"] = t.get("phase") or "—"
+        t["overall_status"] = t.get("overall_status") or "—"
+        t["conditions"] = t.get("conditions") or ""
+        t["why_stopped"] = t.get("why_stopped") or ""
+        t["nct_url"] = "https://clinicaltrials.gov/study/" + (t.get("nct_id") or "")
+    for s in structs:
+        s["inhibitor_type"] = _inhibitor_type(s.get("dfg"), s.get("ac_helix"))
+    return {"selected_drug_id": cid, "drug_summary_ai": "", "drug_detail": comp,
+            "drug_trials": trials, "drug_structures": structs}
+
+
+def _playground_view(pid: int) -> dict:
+    """Playground 하나를 여는 데 필요한 데이터."""
+    with shared_read():
+        g = pgdb.get_playground(pid)
+        if not g:
+            raise LookupError("이 주제를 찾을 수 없습니다(삭제되었을 수 있음).")
+        messages, papers = pgdb.get_messages(pid), pgdb.list_playground_papers(pid)
+    digest = g.get("digest") or ""
+    return {"active_pg_id": pid, "pg_name": g["name"], "pg_parent_id": g.get("parent_id") or 0,
+            "pg_digest": digest, "pg_digest_updated": g.get("digest_updated_at") or "",
+            "pg_messages": messages, "pg_papers": papers,
+            "pg_show_raw": not digest.strip(),     # 정리본이 있으면 대화 원문은 접어 둔다
+            "pg_input": "", "pg_status": ""}
+
+
+async def _guarded(fn, *args) -> dict:
+    """긴 작업을 스레드에서 실행. 예외도 {"error"} 로 바꿔 '분석 중' 표시가 멈추지 않는 일을 막는다."""
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except Exception as e:
+        return {"error": _friendly_error(e)}
+
+
+def _find_protein(q: str) -> str | None:
+    """DB 에 있는 단백질이면 uid. UniProt ID·유전자명·별칭(cMET, HER2 등) 모두 인식."""
+    name = normalize_gene_name(q)[0].upper()
+    return find_protein_id([q.strip().upper(), name])
+
+
+def _add_paper_ref(pid: int, uid: str, title: str, doi: str = "", storage_path: str = "") -> dict:
+    """문헌 추가 + DB 논문 매칭 → {"papers", "match"}."""
+    paper_id = pgdb.add_playground_paper(pid, title or doi, doi=doi, storage_path=storage_path)
+    m = pgdb.match_paper_to_db(uid, title=title, doi=doi)
+    if m and paper_id:
+        pgdb.set_paper_match(paper_id, m["structure_id"])
+    return {"papers": pgdb.list_playground_papers(pid), "match": (m or {}).get("structure_id", "")}
+
+
+def _prepare_upload(prefix: str, fname: str) -> tuple[str, str]:
+    """(저장 경로, 브라우저가 직접 PUT 할 서명 URL)"""
+    from supabase_storage import create_signed_upload, storage_path_for
+    path = storage_path_for(prefix, fname)
+    url = create_signed_upload(path).get("signed_url")
+    if not url:
+        raise RuntimeError("서명 URL 생성 실패")
+    return path, url
+
+
+def _put_script(input_id: str, url: str) -> str:
+    """파일 input 의 파일을 서명 URL 로 직접 PUT 하는 JS."""
+    return (
+        "(async () => {"
+        f"  const inp = document.getElementById({_json.dumps(input_id)});"
+        "  if (!inp || !inp.files || !inp.files[0]) return {error:'파일 없음'};"
+        "  try {"
+        f"    const r = await fetch({_json.dumps(url)}, {{"
+        "      method:'PUT', headers:{'x-upsert':'true'}, body: inp.files[0]"
+        "    });"
+        "    if (r.ok) return {ok:true};"
+        "    const t = await r.text();"
+        "    return {error:'HTTP '+r.status+' '+(t||'').slice(0,120)};"
+        "  } catch(e){ return {error:String(e)}; }"
+        "})()"
+    )
+
+
+# ═══════════════════════════════════════════
 # State
 # ═══════════════════════════════════════════
 class State(rx.State):
@@ -187,6 +503,10 @@ class State(rx.State):
     collecting: bool = False
     collect_status: str = ""
     not_found: bool = False
+    db_error: str = ""             # 화면 상단 오류 배너 (빈 값이면 숨김)
+    notice: str = ""               # 수집이 일부만 끝났을 때 등의 안내
+    detail_loading: bool = False   # PDB 행 클릭 → 세부 조회 중
+    _open_seq: int = 0             # 단백질 열기 요청 번호(늦게 도착한 이전 응답 무시)
 
     selected_uid: str = ""
     gene_name: str = ""
@@ -220,6 +540,7 @@ class State(rx.State):
     uploading: bool = False
     has_pdf: bool = False   # 현재 PDB 에 저장된 PDF 있는지
     _pending_storage_path: str = ""   # 진행 중 Storage 업로드 경로
+    _pending_sid: str = ""            # 업로드를 시작한 PDB (도중에 다른 행을 눌러도 원래 PDB 에 저장)
     has_storage_pdf: bool = False     # 현재 PDF 가 Storage 저장분인지
     # papers 테이블에만 있는 전체 분석 논문(과거 유실분 등) — PDF 없이도 구조화 가능
     has_full_paper: bool = False
@@ -277,6 +598,7 @@ class State(rx.State):
     # Playground 문헌 PDF 업로드(Storage 직접업로드)
     _pending_pg_paper_path: str = ""
     _pending_pg_paper_title: str = ""
+    _pending_pg_id: int = 0
     pg_uploading: bool = False
 
     @rx.var
@@ -340,215 +662,21 @@ class State(rx.State):
         return len(self.selected_structure_ids)
 
     # ── 내부 헬퍼 (동기) ──
-    def _apply_protein(self, uid: str):
-        """헤더 + 도메인 + 시퀀스 + 구조 표를 State 에 적재 (async with self 안에서 호출)."""
-        p = get_protein(uid) or {}
-        self.selected_uid = uid
-        self.gene_name = p.get("gene_name") or ""
-        self.organism = p.get("organism") or ""
-        seq_len = p.get("sequence_length") or 0
-        self.seq_length = seq_len
+    # ── 내부 헬퍼 ──
+    def _apply(self, view: dict):
+        for k, val in view.items():
+            setattr(self, k, val)
 
-        # 도메인 트랙 (위치% 미리 계산)
-        doms = get_domains_by_uniprot(uid)
-        out = []
-        for i, d in enumerate(doms):
-            start = d.get("start_pos") or 0
-            end = d.get("end_pos") or seq_len or 1
-            denom = seq_len or end or 1
-            left = max(0.0, (start - 1) / denom * 100)
-            width = max(0.8, (end - start + 1) / denom * 100)
-            nm = d.get("name") or "domain"
-            out.append({
-                "name": nm,
-                "range": f"{start}-{end}",
-                "label": f"{nm} ({start}-{end})",
-                "left": f"{left:.2f}%", "width": f"{width:.2f}%",
-                "color": _DOMAIN_COLORS[i % len(_DOMAIN_COLORS)],
-            })
-        self.domains = out
-
-        # 시퀀스 (UniProt 형식)
-        seq = load_sequence_from_file(p.get("sequence_path", "")) if p.get("sequence_path") else ""
-        self.sequence_fmt = _format_sequence(seq)
-
-        denom = seq_len or 1390
-        # 도메인 세그먼트(배경 컨텍스트) — 모든 구조 행에 공통 첨부 (그리드 커버리지 셀 배경)
-        dom_segs = [{"left": d["left"], "width": d["width"],
-                     "color": d["color"], "label": d["label"]} for d in out]
-
-        # 구조 표 (+ KLIFS: DFG/αC/추정 타입 + 행 내 UniProt 커버리지 막대)
-        import re as _re
-        structs = get_structures_by_uniprot(uid)
-        sids = [s["structure_id"] for s in structs]
-        mut_map = get_mutations_bulk(sids)
-        klifs_map = get_klifs_bulk(sids)
-        for s in structs:
-            muts = mut_map.get(s["structure_id"], [])
-            s["mutations_str"] = "; ".join(m["mutation"] for m in muts) if muts else "-"
-            k = klifs_map.get(s["structure_id"]) or {}
-            s["dfg"] = k.get("dfg") or "-"
-            s["ac_helix"] = k.get("ac_helix") or "-"
-            s["inhibitor_type"] = _inhibitor_type(k.get("dfg"), k.get("ac_helix"))
-            # 행 내 커버리지 막대 좌표 (residue_range → %)
-            s["dom_segs"] = dom_segs
-            s["cov_left"] = ""
-            s["cov_width"] = ""
-            rng = (s.get("residue_range") or "").strip()
-            if rng and rng not in ("-", "None"):
-                nums = _re.findall(r"\d+", rng)
-                if len(nums) >= 2:
-                    start, end = int(nums[-2]), int(nums[-1])
-                    if end >= start:
-                        cstart = min(max(start, 1), denom)
-                        cend = min(max(end, 1), denom)
-                        cl = (cstart - 1) / denom * 100
-                        cw = max(0.4, (cend - cstart + 1) / denom * 100)
-                        if cl + cw > 100:
-                            cw = 100 - cl
-                        s["cov_left"] = f"{cl:.2f}%"
-                        s["cov_width"] = f"{cw:.2f}%"
-        self.structures = structs
-
-        # 변이 트랙 — protein 전체 고유 변이 위치
-        all_muts = get_all_mutations_by_uniprot(uid)
-        seen_keys: set = set()
-        track_items = []
-        for m in all_muts:
-            pos = m.get("position")
-            if not pos:
-                continue
-            key = (pos, m.get("mutation", ""))
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            cpos = min(max(pos, 1), denom)   # 범위 밖 좌표 클램프
-            left = (cpos - 1) / denom * 100
-            track_items.append({
-                "left": f"{left:.2f}%",
-                "color": "#6b7cff",   # 단일 색상 (category 데이터 미구현)
-                "mutation": m.get("mutation", ""),
-                "position": str(pos),
-                "label": f"{m.get('mutation', '')} @ {pos}",
-            })
-        self.mutation_track_items = track_items
-
-        # 눈금: 적응형 간격 (단백질 길이에 맞춰 ~7개 구획)
-        ticks = []
-        step = max(50, round(denom / 7 / 50) * 50)
-        pos = 1
-        while pos <= denom:
-            ticks.append({"left": f"{(pos - 1) / denom * 100:.2f}%", "label": str(pos)})
-            pos += step
-        self.ruler_ticks = ticks
-
-        # 약물 테이블 (임상단계 + 결합 PDB 중심 — 데이터 없으면 빈 리스트)
+    async def _db(self, fn, *args):
+        """DB/네트워크 작업을 별도 스레드에서 실행. 실패하면 배너에 표시하고 None.
+        (성공했는데 반환값이 없는 작업은 True)"""
         try:
-            self.drug_rows = get_clinical_drugs_by_uniprot(uid, self.drugs_only)
-        except Exception:
-            self.drug_rows = []
-        # 약물 상세 초기화
-        self.selected_drug_id = ""
-        self.drug_detail = {}
-        self.drug_trials = []
-        self.drug_structures = []
-        self.drug_summary_ai = ""
-
-        # 논문 (papers + paper_analysis 병합 단일 목록)
-        try:
-            self.paper_list = get_papers_unified(uid)
-        except Exception:
-            self.paper_list = []
-
-        # 문헌 Playground 목록 + 열린 Playground 초기화
-        try:
-            self.playgrounds = pgdb.list_playgrounds(uid)
-        except Exception:
-            self.playgrounds = []
-        self._reset_playground_view()
-
-        # 세부 패널 초기화
-        self.detail_sid = ""
-        self.detail = {}
-
-    def _load_detail(self, sid: str):
-        """클릭한 PDB 의 세부 + 기존 구조화 분석을 적재."""
-        self.detail_sid = sid
-        self.detail = get_structure(sid) or {}
-        self.detail_mutations = get_mutations_by_structure(sid)
-        ligs = get_ligands_by_structure(sid)
-        for l in ligs:  # 리간드 2D 구조 이미지 URL (RCSB CCD depiction)
-            lid = (l.get("ligand_id") or "").strip()
-            l["ligand_id"] = lid
-            l["ligand_name"] = l.get("ligand_name") or ""
-            l["img_url"] = (f"https://cdn.rcsb.org/images/ccd/labeled/{lid[0].upper()}/{lid}.svg"
-                            if lid else "")
-            l["rcsb_url"] = (f"https://www.rcsb.org/ligand/{lid}" if lid else "")
-        self.detail_ligands = ligs
-        partners = get_partners_by_structure(sid)
-        chains_map = get_all_chains_by_structure(sid)
-        for pp in partners:
-            pp["chains_str"] = ", ".join(chains_map.get(pp["id"], [])) or (pp.get("partner_chain_id") or "-")
-        self.detail_partners = partners
-        self.detail_oligos = get_oligosaccharides_by_structure(sid)
-        k = get_klifs_by_structure(sid)
-        if k and (k.get("dfg") or k.get("ac_helix")):
-            self.detail_klifs_str = f"DFG: {k.get('dfg') or '-'} / αC-helix: {k.get('ac_helix') or '-'}"
-        else:
-            self.detail_klifs_str = ""
-        # 기존 구조화 분석 (DOI 공유 — 같은 논문 형제 구조의 분석도 반영)
-        pa = get_paper_analysis_shared(sid)
-        if pa and pa.get("structured"):
-            self.pdb_conditions = pa["structured"]
-            self.has_conditions = True
-        else:
-            self.pdb_conditions = {}
-            self.has_conditions = False
-        # papers 테이블에만 있는 전체 분석 논문(과거 유실분): PDF 없이도 구조화 가능하게
-        fp = get_paper_by_structure(sid)
-        if fp and (fp.get("analysis_md") or "").strip():
-            self.has_full_paper = True
-            self.full_paper_title = fp.get("title") or "(제목 없음)"
-            self._full_paper_text = fp.get("analysis_md") or ""
-        else:
-            self.has_full_paper = False
-            self.full_paper_title = ""
-            self._full_paper_text = ""
-        # 업로드 상태 초기화 + 이 PDB(또는 같은 DOI 형제)에 저장된 PDF 반영
-        stored_name = (pa or {}).get("pdf_name") or ""
-        self.uploaded_name = stored_name
-        self.has_pdf = bool(stored_name)
-        # ★렉 방지: Storage 서명 URL 생성(네트워크)은 여기서 안 함 — '열기' 클릭 시 on-demand.
-        #  Storage 여부만 표시해 열기 방식을 결정.
-        self.has_storage_pdf = bool((pa or {}).get("pdf_storage_path"))
-        self.uploaded_pdf_path = ""
-        self.uploading = False
-        self.cond_status = ""
-        # 이 PDB 에 결합한 약물(ChEMBL 매핑) — 구조↔약물 연결
-        try:
-            drugs = get_drugs_for_structure(sid)
-            for d in drugs:
-                d["pref_name"] = d.get("pref_name") or d.get("chembl_id") or ""
-                d["phase_label"] = _phase_label(d.get("max_phase"))
-                d["median_pchembl"] = d.get("median_pchembl")
-                d["chembl_url"] = ("https://www.ebi.ac.uk/chembl/compound_report_card/"
-                                   + (d.get("chembl_id") or ""))
-            self.detail_drugs = drugs
-        except Exception:
-            self.detail_drugs = []
-
-    def _resolve_or_collect(self, q: str) -> str | None:
-        """DB 우선(UniProt ID/gene 매칭) → 없으면 신규 수집. uid 반환(실패 None). (스레드 실행)"""
-        p = get_protein(q.upper())
-        if p:
-            return p["uniprot_id"]
-        for pr in get_all_proteins():
-            if (pr.get("gene_name") or "").upper() == q.upper():
-                return pr["uniprot_id"]
-        res = collect_protein(q)
-        if res.get("error"):
+            result = await asyncio.to_thread(fn, *args)
+        except Exception as e:
+            self.db_error = _friendly_error(e)
             return None
-        return res["uniprot_id"]
+        self.db_error = ""
+        return True if result is None else result
 
     # ── 이벤트 ──
     @rx.event
@@ -581,55 +709,128 @@ class State(rx.State):
         self.pg_paper_doi = value
 
     @rx.event
-    def load_collected(self):
+    async def load_collected(self):
         """수집 완료된 단백질 목록 로드 (검색창 최근 목록)."""
+        rows = await self._db(get_proteins_overview)
+        if rows is not None:
+            self.collected_proteins = rows
+
+    @rx.event
+    def dismiss_messages(self):
+        self.db_error = ""
+        self.notice = ""
+
+    async def _show_protein(self, uid: str, seq: int) -> bool:
+        """(백그라운드 전용) 조회는 잠금 밖에서, 적용만 잠금 안에서. 약물 자동 수집이 필요하면 True."""
         try:
-            self.collected_proteins = get_proteins_overview()
-        except Exception:
-            self.collected_proteins = []
+            view = await asyncio.to_thread(_protein_view, uid, self.drugs_only)
+        except Exception as e:
+            async with self:
+                if seq == self._open_seq:
+                    self.collecting = False
+                    self.collect_status = ""
+                    self.db_error = _friendly_error(e)
+            return False
+        async with self:
+            if seq != self._open_seq:
+                return False
+            self._apply(view)
+            self.collecting = False
+            self.collect_status = ""
+            return not self.drug_rows
 
     @rx.event(background=True)
     async def open_protein(self, uid: str):
         """수집된 단백질 카드 클릭 → 바로 로드 (재수집 없이)."""
         async with self:
+            self._open_seq += 1
+            seq = self._open_seq
             self.collecting = True
             self.not_found = False
+            self.db_error = ""
+            self.notice = ""
             self.collect_status = "로딩 중..."
-            self.selected_uid = ""
             self.query = ""
-        need_chembl = False
-        async with self:
-            self._apply_protein(uid)
-            self.collecting = False
-            self.collect_status = ""
-            need_chembl = not self.drug_rows
-        if need_chembl:
+        if await self._show_protein(uid, seq):
             return State.fetch_chembl
 
     @rx.event(background=True)
     async def search(self):
-        q = self.query.strip()
-        if not q:
-            return
+        """DB 에 있으면 바로 열고, 없으면 새로 수집."""
         async with self:
+            q = self.query.strip()
+            if not q or self.collecting:
+                return
+            self._open_seq += 1
+            seq = self._open_seq
             self.collecting = True
             self.not_found = False
-            self.collect_status = f"'{q}' 조회/수집 중... (새 단백질은 수 분 소요)"
-            self.selected_uid = ""
-            self.structures = []
-            self.selected_structure_ids = []
-        uid = await asyncio.to_thread(self._resolve_or_collect, q)
-        need_chembl = False
-        async with self:
-            self.collecting = False
-            self.collect_status = ""
-            if uid:
-                self._apply_protein(uid)
-                need_chembl = not self.drug_rows   # 활성 데이터 없으면 자동 수집
-            else:
-                self.not_found = True
-        if need_chembl:
+            self.db_error = ""
+            self.notice = ""
+            self.collect_status = f"'{q}' 조회 중..."
+        try:
+            uid = await asyncio.to_thread(_find_protein, q)
+        except Exception as e:
+            async with self:
+                self.collecting = False
+                self.collect_status = ""
+                self.db_error = _friendly_error(e)
+            return
+        if not uid:
+            uid = await self._collect(q)
+        if uid and await self._show_protein(uid, seq):
             return State.fetch_chembl
+
+    @rx.event(background=True)
+    async def refresh_protein(self):
+        """현재 단백질의 새 구조와 지난번에 못 받은 항목만 이어서 수집."""
+        async with self:
+            uid = self.selected_uid
+            if not uid or self.collecting:
+                return
+            self._open_seq += 1
+            seq = self._open_seq
+            self.collecting = True
+            self.db_error = ""
+            self.notice = ""
+        if await self._collect(uid):
+            await self._show_protein(uid, seq)
+
+    async def _collect(self, q: str) -> str | None:
+        """(백그라운드 전용) 수집을 스레드에서 돌리며 진행률을 1초마다 표시. 실패 시 None."""
+        prog = {"text": "수집 준비 중"}
+
+        def report(stage: str, cur: int, tot: int):
+            prog["text"] = f"{stage} ({cur}/{tot})" if tot else stage
+
+        task = asyncio.create_task(asyncio.to_thread(collect_protein, q, report))
+        shown = ""
+        while not task.done():
+            if prog["text"] != shown:
+                shown = prog["text"]
+                async with self:
+                    self.collect_status = f"'{q}' {shown} — 새 단백질은 수 분 걸립니다"
+            await asyncio.wait({task}, timeout=1.0)
+        try:
+            res = task.result()
+        except Exception as e:
+            async with self:
+                self.collecting = False
+                self.collect_status = ""
+                self.db_error = _friendly_error(e)
+            return None
+        async with self:
+            if res.get("error"):
+                self.collecting = False
+                self.collect_status = ""
+                self.not_found = True
+                return None
+            if res.get("failed"):
+                names = {"structures": "구조", "complex": "리간드·파트너", "mutations": "변이", "klifs": "KLIFS"}
+                self.notice = ("외부 서버 문제로 일부를 받지 못했습니다: "
+                               + ", ".join(f"{names[k]} {n}건" for k, n in res["failed"].items())
+                               + ". '데이터 보완'을 누르면 남은 부분만 이어서 수집합니다.")
+        return res["uniprot_id"]
 
     def _do_chembl(self, uid: str) -> dict:
         """(스레드) ChEMBL 활성 수집 + UniChem 리간드→약물 매핑. 구조↔약물 연결까지 채운다."""
@@ -661,16 +862,22 @@ class State(rx.State):
                 return
             self.chembl_busy = True
             self.chembl_status = "ChEMBL 활성 + 리간드-약물 매핑 수집 중... (수 분 소요)"
+            drugs_only = self.drugs_only
         res = await asyncio.to_thread(self._do_chembl, uid)
+        rows = []
+        if not res.get("error"):
+            try:
+                rows = await asyncio.to_thread(get_clinical_drugs_by_uniprot, uid, drugs_only)
+            except Exception as e:
+                res = {"error": _friendly_error(e)}
         async with self:
             self.chembl_busy = False
+            if self.selected_uid != uid:
+                return      # 그 사이 다른 단백질로 이동함
             if res.get("error"):
                 self.chembl_status = "수집 실패: " + res["error"]
             else:
-                try:
-                    self.drug_rows = get_clinical_drugs_by_uniprot(uid, self.drugs_only)
-                except Exception:
-                    self.drug_rows = []
+                self.drug_rows = rows
                 n_c = res.get("compounds", 0)
                 n_b = res.get("bioactivities", 0)
                 uni = res.get("unichem") or {}
@@ -688,49 +895,32 @@ class State(rx.State):
             r.get("structure_id") for r in rows if r.get("structure_id")
         ]
 
+    async def _show_detail(self, sid: str):
+        """세부 패널 로드. 조회 중 표시를 먼저 보낸다(async generator)."""
+        self.detail_loading = True
+        yield
+        view = await self._db(_detail_view, sid)
+        if view is not None:
+            self._apply(view)
+        self.detail_loading = False
+
     @rx.event
-    def on_row_clicked(self, row: dict):
+    async def on_row_clicked(self, row: dict):
         sid = row.get("structure_id")
         if sid:
-            self._load_detail(sid)
+            async for _ in self._show_detail(sid):
+                yield
+
+    async def _load_drug(self, cid: str | None):
+        if cid:
+            view = await self._db(_drug_view, cid, self.selected_uid)
+            if view is not None:
+                self._apply(view)
 
     @rx.event
-    def on_drug_clicked(self, row: dict):
+    async def on_drug_clicked(self, row: dict):
         """약물 행 클릭 → 상세(임상단계·진행상황·임상시험·결합 PDB+type) 로드."""
-        self._load_drug(row.get("chembl_id"))
-
-    def _load_drug(self, cid: str | None):
-        if not cid:
-            return
-        self.selected_drug_id = cid
-        self.drug_summary_ai = ""
-        try:
-            det = get_drug_detail(cid, self.selected_uid)
-            comp = det.get("compound", {}) or {}
-            comp["drug_name"] = comp.get("pref_name") or cid
-            comp["phase_label"] = _phase_label(comp.get("max_phase"))
-            comp["clinical_status"] = comp.get("clinical_status") or "-"
-            comp["molecule_type"] = comp.get("molecule_type") or "—"
-            self.drug_detail = comp
-            trials = det.get("trials", []) or []
-            for t in trials:
-                t["title"] = (t.get("title") or "")[:110]
-                t["phase"] = t.get("phase") or "—"
-                t["overall_status"] = t.get("overall_status") or "—"
-                t["conditions"] = t.get("conditions") or ""
-                t["why_stopped"] = t.get("why_stopped") or ""
-                t["nct_url"] = ("https://clinicaltrials.gov/study/" + (t.get("nct_id") or ""))
-            self.drug_trials = trials
-        except Exception:
-            self.drug_detail = {}
-            self.drug_trials = []
-        try:
-            structs = get_structures_for_drug(cid, self.selected_uid)
-            for s in structs:
-                s["inhibitor_type"] = _inhibitor_type(s.get("dfg"), s.get("ac_helix"))
-            self.drug_structures = structs
-        except Exception:
-            self.drug_structures = []
+        await self._load_drug(row.get("chembl_id"))
 
     def _do_trial_summary(self, cid: str) -> str:
         from ct_fetcher import summarize_trials_llm
@@ -757,34 +947,35 @@ class State(rx.State):
         self.active_tab = tab
 
     @rx.event
-    def open_drug_from_structure(self, chembl_id: str):
+    async def open_drug_from_structure(self, chembl_id: str):
         """PDB 세부의 결합 약물 클릭 → 약물 탭으로 전환 + 약물 상세 로드 (역방향 연결)."""
         if chembl_id:
-            self._load_drug(chembl_id)
             self.active_tab = "bio"
+            await self._load_drug(chembl_id)
 
     @rx.event
-    def open_structure_from_drug(self, sid: str):
+    async def open_structure_from_drug(self, sid: str):
         """약물 상세의 결합 PDB 클릭 → PDB 구조 탭으로 전환 + 구조 세부 로드 (축 간 이동)."""
         if sid:
-            self._load_detail(sid)
             self.active_tab = "pdb"
+            async for _ in self._show_detail(sid):
+                yield
 
     @rx.event
-    def toggle_drugs_only(self, val: bool):
+    async def toggle_drugs_only(self, val: bool):
         """약물만 / 활성 화합물 전체 토글."""
         self.drugs_only = val
         if self.selected_uid:
-            try:
-                self.drug_rows = get_clinical_drugs_by_uniprot(self.selected_uid, val)
-            except Exception:
-                self.drug_rows = []
+            rows = await self._db(get_clinical_drugs_by_uniprot, self.selected_uid, val)
+            if rows is not None:
+                self.drug_rows = rows
 
     # ── PDB별 논문 구조화 분석 (실험 세부조건) ──
     def _do_conditions(self, pdf: str, sid: str) -> dict:
         from paper_pipeline import extract_construct_conditions
         # 임시 경로 없으면 DB 에 저장된 PDF 바이트로 임시파일 생성 (DOI 공유 포함)
-        if not pdf:
+        temp = not pdf
+        if temp:
             data, _ = get_paper_pdf_shared(sid)
             if not data:
                 return {"error": "저장된 PDF가 없습니다."}
@@ -792,7 +983,11 @@ class State(rx.State):
             fd, pdf = tempfile.mkstemp(suffix=".pdf")
             with os.fdopen(fd, "wb") as o:
                 o.write(data)
-        r = extract_construct_conditions(pdf)
+        try:
+            r = extract_construct_conditions(pdf)
+        finally:
+            if temp:
+                os.unlink(pdf)
         if r.get("error"):
             return r
         upsert_paper_conditions(sid, r["conditions"])
@@ -808,15 +1003,16 @@ class State(rx.State):
             self.cond_status = "논문 구조화 분석 중... (수십 초~수 분)"
             pdf = self.uploaded_pdf_path
             sid = self.detail_sid
-        res = await asyncio.to_thread(self._do_conditions, pdf, sid)
+        res = await _guarded(self._do_conditions, pdf, sid)
         async with self:
             self.cond_analyzing = False
             if res.get("error"):
                 self.cond_status = "오류: " + res["error"]
             else:
                 self.cond_status = "분석 완료 — Supabase 저장됨"
-                self.pdb_conditions = res["conditions"]
-                self.has_conditions = True
+                if self.detail_sid == sid:
+                    self.pdb_conditions = res["conditions"]
+                    self.has_conditions = True
 
     def _do_conditions_from_text(self, text: str, sid: str) -> dict:
         from paper_pipeline import extract_conditions_from_text
@@ -837,19 +1033,20 @@ class State(rx.State):
             self.cond_status = "기존 분석본에서 구조화 추출 중... (수십 초)"
             txt = self._full_paper_text
             sid = self.detail_sid
-        res = await asyncio.to_thread(self._do_conditions_from_text, txt, sid)
+        res = await _guarded(self._do_conditions_from_text, txt, sid)
         async with self:
             self.cond_analyzing = False
             if res.get("error"):
                 self.cond_status = "오류: " + res["error"]
             else:
                 self.cond_status = "구조화 완료 (기존 분석본 기반) — Supabase 저장됨"
-                self.pdb_conditions = res["conditions"]
-                self.has_conditions = True
+                if self.detail_sid == sid:
+                    self.pdb_conditions = res["conditions"]
+                    self.has_conditions = True
 
     # ── Phase 2: 논문 업로드 (Supabase Storage 직접 업로드 — Cloud 크기한계 우회) ──
     @rx.event
-    def start_direct_upload(self, value):
+    async def start_direct_upload(self, value):
         """파일 선택 시: 서명 업로드 URL 생성 후, 브라우저가 Storage 로 직접 PUT (call_script)."""
         # value 는 파일 input 의 값(가짜 경로) — 파일명 추출
         raw = value if isinstance(value, str) else ""
@@ -862,12 +1059,7 @@ class State(rx.State):
             self.cond_status = "PDF 파일만 업로드할 수 있습니다."
             return
         try:
-            from supabase_storage import create_signed_upload, storage_path_for
-            path = storage_path_for(sid, fname)
-            sig = create_signed_upload(path)
-            signed_url = sig.get("signed_url")
-            if not signed_url:
-                raise RuntimeError("서명 URL 생성 실패")
+            path, url = await asyncio.to_thread(_prepare_upload, sid, fname)
         except Exception as ex:
             self.cond_status = ("업로드 준비 실패: " + str(ex)[:150] +
                                 " (secrets 에 SUPABASE_SERVICE_KEY 필요)")
@@ -875,46 +1067,40 @@ class State(rx.State):
         self.uploading = True
         self.uploaded_name = fname
         self._pending_storage_path = path
+        self._pending_sid = sid
         self.analyze_result_md = ""
         self.analyze_status = ""
         self.cond_status = "Storage 로 업로드 중... (대용량도 가능)"
-        # 브라우저 → Supabase Storage 직접 PUT (Reflex 백엔드 안 거침 → 크기 무제한)
-        js = (
-            "(async () => {"
-            "  const inp = document.getElementById('pdf_direct_input');"
-            "  if (!inp || !inp.files || !inp.files[0]) return {error:'파일 없음'};"
-            "  try {"
-            "    const r = await fetch(" + repr(signed_url) + ", {"
-            "      method:'PUT', headers:{'x-upsert':'true'}, body: inp.files[0]"
-            "    });"
-            "    if (r.ok) return {ok:true};"
-            "    const t = await r.text();"
-            "    return {error:'HTTP '+r.status+' '+(t||'').slice(0,120)};"
-            "  } catch(e){ return {error:String(e)}; }"
-            "})()"
-        )
-        return rx.call_script(js, callback=State.on_direct_upload_result)
+        # 브라우저 → Supabase Storage 직접 PUT (Reflex 백엔드 안 거침)
+        return rx.call_script(_put_script("pdf_direct_input", url), callback=State.on_direct_upload_result)
 
     @rx.event
-    def on_direct_upload_result(self, result):
+    async def on_direct_upload_result(self, result):
         """Storage 업로드 콜백 → 실제 저장 검증 후 DB 에 경로 저장."""
         self.uploading = False
-        self.has_pdf = False
-        # JS PUT 이 에러를 보고했으면 실패
+        sid, path, name = self._pending_sid, self._pending_storage_path, self.uploaded_name
         if isinstance(result, dict) and result.get("error"):
             self.cond_status = "업로드 실패: " + str(result.get("error"))
             return
-        # ★실제로 Storage 에 파일이 올라갔는지 서버에서 검증 (이름만 남는 문제 방지)
-        try:
+        if not sid or not path:
+            return
+        name = path.rsplit("/", 1)[-1] if self.detail_sid != sid else name
+
+        def save() -> bool:
             from supabase_storage import object_exists
-            if not object_exists(self._pending_storage_path):
-                self.uploaded_name = ""
-                self.cond_status = "업로드 실패 — Storage 에 파일이 확인되지 않습니다. 다시 시도하세요."
-                return
-            from database import save_paper_storage
-            save_paper_storage(self.detail_sid, self._pending_storage_path, self.uploaded_name)
-        except Exception as ex:
-            self.cond_status = "저장/검증 실패: " + str(ex)[:150]
+            if not object_exists(path):     # 이름만 남고 파일이 없는 상태 방지
+                return False
+            save_paper_storage(sid, path, name)
+            return True
+
+        ok = await self._db(save)
+        self._pending_sid = ""
+        self._pending_storage_path = ""
+        if not ok:
+            self.cond_status = "업로드 실패 — Storage 에 파일이 확인되지 않습니다. 다시 시도하세요."
+            return
+        if self.detail_sid != sid:
+            self.notice = f"{sid} 논문 업로드 완료."
             return
         self.has_pdf = True
         self.has_storage_pdf = True
@@ -924,47 +1110,42 @@ class State(rx.State):
         self.cond_status = "새 PDF 업로드 완료 (Storage) — '구조화 분석'을 눌러 새로 분석하세요."
 
     @rx.event
-    def open_pdf(self):
-        """논문 PDF 새 창 열기 — 클릭 시에만 URL 생성(행 클릭마다 네트워크 렉 방지)."""
+    async def open_pdf(self):
+        """논문 PDF 새 창 열기 — 클릭 시에만 URL 생성."""
         sid = self.detail_sid
         if not sid:
             return
-        try:
-            sp = get_paper_storage_path(sid)
-        except Exception:
-            sp = None
-        if sp:
-            try:
+
+        def locate() -> str:
+            pa = get_paper_analysis_shared(sid) or {}
+            if pa.get("pdf_storage_path"):
                 from supabase_storage import create_signed_download
-                url = create_signed_download(sp)
-                if url:
-                    return rx.redirect(url, is_external=True)
-            except Exception:
-                pass
-            self.cond_status = "PDF 링크 생성 실패"
+                return create_signed_download(pa["pdf_storage_path"])
+            _materialize_pdf(sid)      # DB 에 저장된 PDF → /_upload 서빙 파일
+            return ""
+
+        url = await self._db(locate)
+        if url is None:
+            self.cond_status = "PDF 를 열지 못했습니다."
             return
-        # 레거시 pdf_bytes → /_upload 서빙파일 적재 후 열기
-        try:
-            _materialize_pdf(sid)
-        except Exception:
-            pass
-        return rx.redirect(rx.get_upload_url(sid + ".pdf"), is_external=True)
+        return rx.redirect(url or rx.get_upload_url(sid + ".pdf"), is_external=True)
 
     @rx.event
-    def delete_paper_event(self, sids):
-        """업로드 논문 삭제(PDF·구조화·Storage·papers) → 목록 갱신. [요청: 기존 논문 삭제]"""
+    async def delete_paper_event(self, sids):
+        """업로드 논문 삭제(PDF·구조화·Storage·papers) → 목록 갱신."""
         from database import delete_paper
-        try:
-            for sid in (sids or []):
+        sids, uid = list(sids or []), self.selected_uid
+
+        def run():
+            for sid in sids:
                 delete_paper(sid)
-        except Exception:
-            pass
-        # 목록 갱신 + 현재 세부 패널 반영
-        try:
-            self.paper_list = get_papers_unified(self.selected_uid)
-        except Exception:
-            pass
-        if self.detail_sid and self.detail_sid in (sids or []):
+            return get_papers_unified(uid)
+
+        rows = await self._db(run)
+        if rows is None:
+            return
+        self.paper_list = rows
+        if self.detail_sid in sids:
             self.has_pdf = False
             self.has_storage_pdf = False
             self.uploaded_name = ""
@@ -974,125 +1155,78 @@ class State(rx.State):
     # ══════════════════════════════════════════════
     # 문헌 Playground (Claude 연구공간)
     # ══════════════════════════════════════════════
-    def _reset_playground_view(self):
-        """열린 Playground 상태 초기화(목록 화면으로)."""
-        self.active_pg_id = 0
-        self.pg_name = ""
-        self.pg_parent_id = 0
-        self.pg_messages = []
-        self.pg_digest = ""
-        self.pg_digest_updated = ""
-        self.pg_papers = []
-        self.pg_input = ""
-        self.pg_show_raw = False
-        self.pg_status = ""
+    async def _reload_playgrounds(self):
+        rows = await self._db(pgdb.list_playgrounds, self.selected_uid)
+        if rows is not None:
+            self.playgrounds = rows
 
-    def _reload_playgrounds(self):
-        try:
-            self.playgrounds = pgdb.list_playgrounds(self.selected_uid)
-        except Exception:
-            self.playgrounds = []
+    async def _open_playground(self, pid: int):
+        view = await self._db(_playground_view, pid)
+        if view is not None:
+            self._apply(view)
 
     @rx.event
-    def create_playground_event(self):
+    async def create_playground_event(self):
         """새 주제(또는 하위 주제) 생성. new_pg_name/new_pg_parent 사용."""
         name = (self.new_pg_name or "").strip()
         if not name or not self.selected_uid:
             return
-        parent = self.new_pg_parent or None
-        try:
-            pid = pgdb.create_playground(self.selected_uid, name, parent_id=parent)
-        except Exception as e:
-            self.pg_status = f"생성 실패: {e}"
+        pid = await self._db(pgdb.create_playground, self.selected_uid, name, self.new_pg_parent or None)
+        if pid is None:
             return
         self.new_pg_name = ""
         self.new_pg_parent = 0
-        self._reload_playgrounds()
+        await self._reload_playgrounds()
         if pid:
-            self._open_playground(pid)
-
-    def _open_playground(self, pid: int):
-        g = None
-        try:
-            g = pgdb.get_playground(pid)
-        except Exception:
-            g = None
-        if not g:
-            return
-        self.active_pg_id = pid
-        self.pg_name = g["name"]
-        self.pg_parent_id = g.get("parent_id", 0) or 0
-        self.pg_digest = g.get("digest", "") or ""
-        self.pg_digest_updated = g.get("digest_updated_at", "") or ""
-        try:
-            self.pg_messages = pgdb.get_messages(pid)
-        except Exception:
-            self.pg_messages = []
-        try:
-            self.pg_papers = pgdb.list_playground_papers(pid)
-        except Exception:
-            self.pg_papers = []
-        # 정리본 있으면 raw 접힘, 없으면 펼침
-        self.pg_show_raw = not bool(self.pg_digest.strip())
-        self.pg_input = ""
-        self.pg_status = ""
+            await self._open_playground(pid)
 
     @rx.event
-    def open_playground(self, pid: int):
-        self._open_playground(pid)
+    async def open_playground(self, pid: int):
+        await self._open_playground(pid)
 
     @rx.event
     def close_playground(self):
-        self._reset_playground_view()
+        self._apply(_PG_CLOSED)
 
     @rx.event
     def toggle_pg_raw(self):
         self.pg_show_raw = not self.pg_show_raw
 
     @rx.event
-    def rename_playground_event(self):
+    async def rename_playground_event(self):
         name = (self.rename_pg_value or "").strip()
         if not name or not self.active_pg_id:
             return
-        try:
-            pgdb.rename_playground(self.active_pg_id, name)
-        except Exception:
+        if await self._db(pgdb.rename_playground, self.active_pg_id, name) is None:
             return
         self.pg_name = name
         self.rename_pg_value = ""
-        self._reload_playgrounds()
+        await self._reload_playgrounds()
 
     @rx.event
-    def delete_playground_event(self, pid: int):
-        try:
-            pgdb.delete_playground(pid)
-        except Exception:
-            pass
-        if pid == self.active_pg_id:
-            self._reset_playground_view()
-        self._reload_playgrounds()
+    async def delete_playground_event(self, pid: int):
+        if await self._db(pgdb.delete_playground, pid) is None:
+            return
+        await self._reload_playgrounds()
+        # 하위 주제를 열어 둔 채 상위를 지운 경우도 닫는다
+        if self.active_pg_id and self.active_pg_id not in {g["id"] for g in self.playgrounds}:
+            self._apply(_PG_CLOSED)
 
     @rx.event
-    def delete_pg_message_event(self, mid: int):
-        try:
-            pgdb.delete_message(mid)
-        except Exception:
-            pass
-        if self.active_pg_id:
-            try:
-                self.pg_messages = pgdb.get_messages(self.active_pg_id)
-            except Exception:
-                pass
+    async def delete_pg_message_event(self, mid: int):
+        if await self._db(pgdb.delete_message, mid) is None or not self.active_pg_id:
+            return
+        rows = await self._db(pgdb.get_messages, self.active_pg_id)
+        if rows is not None:
+            self.pg_messages = rows
 
-    def _do_pg_chat(self, pid: int) -> str:
-        """(스레드) 연결 문헌 컨텍스트 조립 + Claude 답변 생성."""
-        try:
-            history = pgdb.get_messages(pid)
-            ctx = self._pg_context(pid)
-            return pgllm.run_chat(history, extra_context=ctx,
-                                  uniprot_id=self.selected_uid)
-        except Exception as e:
-            return f"(오류: 답변 생성 실패 — {e})"
+    def _do_pg_chat(self, pid: int, uid: str) -> dict:
+        """(스레드) 연결 문헌 컨텍스트 조립 + Claude 답변 생성 → 저장."""
+        with shared_read():
+            history, ctx = pgdb.get_messages(pid), self._pg_context(pid)
+        answer = pgllm.run_chat(history, extra_context=ctx, uniprot_id=uid)
+        pgdb.add_message(pid, "assistant", answer)
+        return {"messages": pgdb.get_messages(pid), "playgrounds": pgdb.list_playgrounds(uid)}
 
     def _pg_context(self, pid: int) -> str:
         """연결 문헌 + 매칭된 PDB/약물 팩트를 텍스트 컨텍스트로 조립 (P5)."""
@@ -1115,44 +1249,47 @@ class State(rx.State):
 
     @rx.event(background=True)
     async def send_pg_message(self):
-        """사용자 메시지 → raw 누적 → Claude 답변 → raw 누적 → 화면 갱신."""
+        """사용자 메시지 저장 → Claude 답변 생성·저장 → 화면 갱신."""
         async with self:
-            pid = self.active_pg_id
+            pid, uid = self.active_pg_id, self.selected_uid
             text_in = (self.pg_input or "").strip()
             if not pid or not text_in or self.pg_chatting:
                 return
             self.pg_chatting = True
             self.pg_input = ""
             self.pg_status = "답변 생성 중…"
-            # 사용자 메시지를 DB 에 저장(실패 시 조용히 넘기지 말고 알림 + 중단)
-            try:
-                pgdb.add_message(pid, "user", text_in)
-                self.pg_messages = pgdb.get_messages(pid)
-                self.pg_show_raw = True
-            except Exception as e:
+
+        def save_user():
+            pgdb.add_message(pid, "user", text_in)
+            return {"messages": pgdb.get_messages(pid)}
+
+        saved = await _guarded(save_user)
+        async with self:
+            if saved.get("error"):
                 self.pg_chatting = False
                 self.pg_input = text_in   # 입력 복원(유실 방지)
-                self.pg_status = f"저장 실패 — 메시지가 저장되지 않았습니다: {str(e)[:120]}"
+                self.pg_status = "저장 실패 — 메시지가 저장되지 않았습니다. " + saved["error"]
                 return
-        answer = await asyncio.to_thread(self._do_pg_chat, pid)
+            if self.active_pg_id == pid:
+                self.pg_messages = saved["messages"]
+                self.pg_show_raw = True
+        res = await _guarded(self._do_pg_chat, pid, uid)
         async with self:
-            saved = True
-            try:
-                pgdb.add_message(pid, "assistant", answer)
-                self.pg_messages = pgdb.get_messages(pid)
-            except Exception as e:
-                saved = False
-                self.pg_status = f"답변 저장 실패(화면에는 보이나 미저장): {str(e)[:120]}"
             self.pg_chatting = False
-            if saved:
-                self.pg_status = ""
-            self._reload_playgrounds()
+            if res.get("error"):
+                self.pg_status = "답변 생성 실패: " + res["error"]
+                return
+            self.pg_status = ""
+            if self.selected_uid == uid:
+                self.playgrounds = res["playgrounds"]
+            if self.active_pg_id == pid:      # 그 사이 다른 주제를 열었으면 화면은 건드리지 않음
+                self.pg_messages = res["messages"]
 
     @rx.event(background=True)
     async def summarize_playground(self):
         """수동 '정리' 버튼 → 대화 전체를 체계적 정리본(digest)으로 재생성(Sonnet)."""
         async with self:
-            pid = self.active_pg_id
+            pid, uid = self.active_pg_id, self.selected_uid
             if not pid or self.pg_summarizing:
                 return
             if not self.pg_messages:
@@ -1160,51 +1297,46 @@ class State(rx.State):
                 return
             self.pg_summarizing = True
             self.pg_status = "정리본 생성 중…"
-        digest = ""
-        try:
-            history = await asyncio.to_thread(pgdb.get_messages, pid)
-            digest = await asyncio.to_thread(pgllm.generate_digest, history)
-        except Exception as e:
-            digest = ""
-            err = str(e)
+
+        def run() -> dict:
+            digest = pgllm.generate_digest(pgdb.get_messages(pid))
+            if not digest.strip():
+                return {"error": "빈 응답"}
+            pgdb.update_digest(pid, digest)
+            return {"view": _playground_view(pid), "playgrounds": pgdb.list_playgrounds(uid)}
+
+        res = await _guarded(run)
         async with self:
-            if digest.strip():
-                try:
-                    pgdb.update_digest(pid, digest)
-                except Exception:
-                    pass
-                self.pg_digest = digest
-                g = pgdb.get_playground(pid)
-                self.pg_digest_updated = g.get("digest_updated_at", "") if g else ""
-                self.pg_show_raw = False
-                self.pg_status = "정리 완료"
-                self._reload_playgrounds()
-            else:
-                self.pg_status = "정리본 생성 실패"
             self.pg_summarizing = False
+            if res.get("error"):
+                self.pg_status = "정리본 생성 실패: " + res["error"]
+                return
+            if self.selected_uid == uid:
+                self.playgrounds = res["playgrounds"]
+            if self.active_pg_id == pid:
+                for k in ("pg_digest", "pg_digest_updated", "pg_show_raw"):
+                    setattr(self, k, res["view"][k])
+                self.pg_status = "정리 완료"
 
     @rx.event
-    def add_pg_paper_ref(self):
+    async def add_pg_paper_ref(self):
         """제목/DOI 로 문헌 참조 추가 + DB 매칭 시도."""
         pid = self.active_pg_id
         title = (self.pg_paper_title or "").strip()
         doi = (self.pg_paper_doi or "").strip()
         if not pid or not (title or doi):
             return
-        try:
-            paper_id = pgdb.add_playground_paper(pid, title or doi, doi=doi)
-            m = pgdb.match_paper_to_db(self.selected_uid, title=title, doi=doi)
-            if m and paper_id:
-                pgdb.set_paper_match(paper_id, m["structure_id"])
-            self.pg_papers = pgdb.list_playground_papers(pid)
-            self.pg_status = ("DB 논문과 매칭됨: " + m["structure_id"]) if m else "문헌 추가됨(매칭 없음)"
-        except Exception as e:
-            self.pg_status = f"문헌 추가 실패: {e}"
+        res = await self._db(_add_paper_ref, pid, self.selected_uid, title, doi)
+        if res is None:
+            self.pg_status = "문헌 추가 실패"
+            return
+        self.pg_papers = res["papers"]
+        self.pg_status = ("DB 논문과 매칭됨: " + res["match"]) if res["match"] else "문헌 추가됨(매칭 없음)"
         self.pg_paper_title = ""
         self.pg_paper_doi = ""
 
     @rx.event
-    def start_pg_paper_upload(self, value):
+    async def start_pg_paper_upload(self, value):
         """Playground 문헌 PDF 를 Storage 로 직접 업로드(브라우저 PUT)."""
         pid = self.active_pg_id
         if not pid:
@@ -1212,85 +1344,63 @@ class State(rx.State):
             return
         raw = value if isinstance(value, str) else ""
         fname = raw.replace("\\", "/").split("/")[-1] or "uploaded.pdf"
-        if fname and not fname.lower().endswith(".pdf"):
+        if not fname.lower().endswith(".pdf"):
             self.pg_status = "PDF 파일만 업로드할 수 있습니다."
             return
         try:
-            from supabase_storage import create_signed_upload, storage_path_for
-            path = storage_path_for(f"playground/{pid}", fname)
-            sig = create_signed_upload(path)
-            signed_url = sig.get("signed_url")
-            if not signed_url:
-                raise RuntimeError("서명 URL 생성 실패")
+            path, url = await asyncio.to_thread(_prepare_upload, f"playground/{pid}", fname)
         except Exception as ex:
             self.pg_status = "업로드 준비 실패: " + str(ex)[:120]
             return
         self.pg_uploading = True
         self._pending_pg_paper_path = path
         self._pending_pg_paper_title = fname
+        self._pending_pg_id = pid
         self.pg_status = "문헌 업로드 중…"
-        js = (
-            "(async () => {"
-            "  const inp = document.getElementById('pg_paper_input');"
-            "  if (!inp || !inp.files || !inp.files[0]) return {error:'파일 없음'};"
-            "  try {"
-            "    const r = await fetch(" + repr(signed_url) + ", {"
-            "      method:'PUT', headers:{'x-upsert':'true'}, body: inp.files[0]"
-            "    });"
-            "    if (r.ok) return {ok:true};"
-            "    const t = await r.text();"
-            "    return {error:'HTTP '+r.status+' '+(t||'').slice(0,120)};"
-            "  } catch(e){ return {error:String(e)}; }"
-            "})()"
-        )
-        return rx.call_script(js, callback=State.on_pg_paper_upload_result)
+        return rx.call_script(_put_script("pg_paper_input", url), callback=State.on_pg_paper_upload_result)
 
     @rx.event
-    def on_pg_paper_upload_result(self, result):
+    async def on_pg_paper_upload_result(self, result):
         """업로드 검증 → playground_papers 저장 + 파일명↔DB 논문 매칭."""
         self.pg_uploading = False
-        pid = self.active_pg_id
+        pid, path = self._pending_pg_id, self._pending_pg_paper_path
+        title, uid = self._pending_pg_paper_title or "업로드 문헌.pdf", self.selected_uid
+        self._pending_pg_paper_path = ""
+        self._pending_pg_paper_title = ""
         if isinstance(result, dict) and result.get("error"):
             self.pg_status = "업로드 실패: " + str(result.get("error"))
             return
-        try:
+
+        def save() -> dict:
             from supabase_storage import object_exists
-            if not self._pending_pg_paper_path or not object_exists(self._pending_pg_paper_path):
-                self.pg_status = "업로드 실패 — Storage 에서 파일이 확인되지 않습니다."
-                return
-            title = self._pending_pg_paper_title or "업로드 문헌.pdf"
-            paper_id = pgdb.add_playground_paper(pid, title, storage_path=self._pending_pg_paper_path)
-            # 파일명으로 DB 논문 매칭 시도(요구4: 업로드 문헌명 ↔ DB 논문명 대조)
-            m = pgdb.match_paper_to_db(self.selected_uid, title=title)
-            if m and paper_id:
-                pgdb.set_paper_match(paper_id, m["structure_id"])
-            self.pg_papers = pgdb.list_playground_papers(pid)
-            self.pg_status = ("업로드 완료 — DB 논문 매칭: " + m["structure_id"]) if m \
-                else "업로드 완료 (DB 매칭 없음 — DOI 로 참조 추가하면 매칭 정확도↑)"
-        except Exception as ex:
-            self.pg_status = "저장 실패: " + str(ex)[:120]
-        finally:
-            self._pending_pg_paper_path = ""
-            self._pending_pg_paper_title = ""
+            if not path or not object_exists(path):
+                raise LookupError("업로드 실패 — Storage 에서 파일이 확인되지 않습니다.")
+            return _add_paper_ref(pid, uid, title, storage_path=path)
+
+        res = await self._db(save)
+        if res is None:
+            self.pg_status = "문헌 저장 실패"
+            return
+        if self.active_pg_id == pid:
+            self.pg_papers = res["papers"]
+        self.pg_status = ("업로드 완료 — DB 논문 매칭: " + res["match"]) if res["match"] \
+            else "업로드 완료 (DB 매칭 없음 — DOI 로 참조 추가하면 매칭 정확도↑)"
 
     @rx.event
-    def delete_pg_paper_event(self, paper_id: int):
-        try:
-            pgdb.delete_playground_paper(paper_id)
-        except Exception:
-            pass
-        if self.active_pg_id:
-            try:
-                self.pg_papers = pgdb.list_playground_papers(self.active_pg_id)
-            except Exception:
-                pass
+    async def delete_pg_paper_event(self, paper_id: int):
+        if await self._db(pgdb.delete_playground_paper, paper_id) is None or not self.active_pg_id:
+            return
+        rows = await self._db(pgdb.list_playground_papers, self.active_pg_id)
+        if rows is not None:
+            self.pg_papers = rows
 
     @rx.event
-    def open_matched_structure(self, sid: str):
+    async def open_matched_structure(self, sid: str):
         """연결 문헌의 매칭 PDB 클릭 → PDB 구조 탭으로 이동 (유기적 연결)."""
         if sid:
-            self._load_detail(sid)
             self.active_tab = "pdb"
+            async for _ in self._show_detail(sid):
+                yield
 
     def _do_analysis(self, pdf: str, targets: list[str]) -> dict:
         """(스레드) 분석 실행 + papers/paper_analysis 저장."""
@@ -1325,7 +1435,7 @@ class State(rx.State):
             self.analyze_status = "논문 분석 중... (수 분 소요)"
             pdf = self.uploaded_pdf_path
             targets = list(self.selected_structure_ids)
-        res = await asyncio.to_thread(self._do_analysis, pdf, targets)
+        res = await _guarded(self._do_analysis, pdf, targets)
         async with self:
             self.analyzing = False
             if res.get("error"):
@@ -1357,7 +1467,7 @@ class State(rx.State):
             self.analyzing = True
             self.analyze_status = "논문 분석 중... (수 분 소요)"
             pdf = self.uploaded_pdf_path
-        res = await asyncio.to_thread(self._do_standalone, pdf)
+        res = await _guarded(self._do_standalone, pdf)
         async with self:
             self.analyzing = False
             if res.get("error"):
@@ -1400,7 +1510,6 @@ _COLUMN_DEFS = [
 ]
 
 # JS 배열 리터럴로 직렬화 후 placeholder 를 함수 참조로 치환 → raw JS Var 주입
-import json as _json
 _COLUMN_DEFS_JS = rx.Var(
     _json.dumps(_COLUMN_DEFS, ensure_ascii=False).replace('"__PDB_COV__"', "pdbCovRenderer")
 )
@@ -2293,10 +2402,25 @@ def _pdb_detail_panel() -> rx.Component:
 # ═══════════════════════════════════════════
 # 레이아웃 (단일 페이지 — 사이드바 없음)
 # ═══════════════════════════════════════════
+def _messages() -> rx.Component:
+    """오류·안내 배너. 장애를 빈 화면으로 숨기지 않는다."""
+    def bar(text, icon: str, color: str) -> rx.Component:
+        return rx.callout.root(
+            rx.callout.icon(rx.icon(icon, size=16)),
+            rx.hstack(rx.callout.text(text), rx.spacer(),
+                      rx.button("닫기", on_click=State.dismiss_messages, size="1", variant="ghost"),
+                      width="100%", align="center"),
+            color_scheme=color, margin_bottom="0.8rem", width="100%")
+    return rx.fragment(
+        rx.cond(State.db_error != "", bar(State.db_error, "triangle_alert", "red")),
+        rx.cond(State.notice != "", bar(State.notice, "info", "amber")),
+    )
+
+
 def layout(content: rx.Component) -> rx.Component:
     """게이트 없이 바로 콘텐츠 렌더 (비밀번호 제거)."""
     return rx.box(
-        rx.box(content, width="100%", max_width="1500px", margin="0 auto"),
+        rx.box(_messages(), content, width="100%", max_width="1500px", margin="0 auto"),
         padding="1.5rem", width="100%",
     )
 
@@ -2337,15 +2461,21 @@ def _center_search() -> rx.Component:
             rx.heading("PDB database", size="8"),
             rx.text("UniProt 단백질을 검색하면 PDB·KLIFS 정보를 수집해 보여줍니다.",
                     color_scheme="gray"),
-            rx.hstack(
-                rx.input(value=State.query, on_change=State.set_query,
-                         placeholder="단백질 검색 (예: MET, EGFR, P08581)",
-                         width="440px", size="3"),
-                rx.button("🔍 검색", on_click=State.search, disabled=State.collecting, size="3"),
-                spacing="2",
+            # form: 버튼뿐 아니라 Enter 로도 검색된다
+            rx.form(
+                rx.hstack(
+                    rx.input(value=State.query, on_change=State.set_query,
+                             placeholder="단백질 검색 (예: MET, EGFR, P08581)",
+                             width="440px", size="3"),
+                    rx.button("🔍 검색", type="submit", disabled=State.collecting, size="3"),
+                    spacing="2",
+                ),
+                on_submit=State.search, width="auto",
             ),
             rx.cond(State.collecting,
                     rx.hstack(rx.spinner(), rx.text(State.collect_status), spacing="2")),
+            rx.cond((State.db_error != "") & ~State.collecting,
+                    rx.button("목록 다시 불러오기", on_click=State.load_collected, variant="soft")),
             rx.cond(State.not_found,
                     rx.callout("단백질을 찾지 못했습니다. 검색어를 확인하세요.",
                                icon="triangle_alert", color_scheme="red")),
@@ -2388,12 +2518,22 @@ def _top_bar() -> rx.Component:
                 rx.text(State.seq_length.to_string() + " aa", size="2",
                         weight="medium", color=rx.color("gray", 11)),
                 rx.spacer(),
-                rx.input(value=State.query, on_change=State.set_query,
-                         placeholder="다른 단백질 검색", width="220px", size="2"),
-                rx.button("검색", on_click=State.search, disabled=State.collecting, size="2"),
-                rx.cond(State.collecting, rx.spinner()),
+                rx.form(
+                    rx.hstack(
+                        rx.input(value=State.query, on_change=State.set_query,
+                                 placeholder="다른 단백질 검색", width="220px", size="2"),
+                        rx.button("검색", type="submit", disabled=State.collecting, size="2"),
+                        spacing="2",
+                    ),
+                    on_submit=State.search, width="auto",
+                ),
+                rx.button("데이터 보완", on_click=State.refresh_protein, disabled=State.collecting,
+                          size="2", variant="soft",
+                          title="새로 공개된 구조와 지난번에 받지 못한 항목만 수집합니다"),
                 width="100%", align="center", spacing="3", wrap="wrap",
             ),
+            rx.cond(State.collecting,
+                    rx.hstack(rx.spinner(), rx.text(State.collect_status, size="1"), spacing="2")),
             spacing="1", width="100%",
         ),
         position="sticky", top="0", z_index="10",
@@ -2410,6 +2550,8 @@ def _structures_tab() -> rx.Component:
                 "잔기범위(막대)를 표시합니다. 행을 클릭하면 아래에 세부정보 + 논문 분석이 나타납니다.",
                 color_scheme="gray", size="2"),
         _structures_grid(),
+        rx.cond(State.detail_loading,
+                rx.hstack(rx.spinner(), rx.text("세부정보 불러오는 중...", size="2"), spacing="2")),
         _pdb_detail_panel(),
         spacing="3", width="100%", align="start",
     )
@@ -2456,7 +2598,11 @@ def index() -> rx.Component:
     return layout(builder_content())
 
 
+required_password()    # 공개용인데 비밀번호가 비어 있으면 여기서 멈춘다
+
 app = rx.App(
+    # 공개용이면 비밀번호, 아니면 내 PC·Tailscale 전용 (access_gate.py)
+    api_transformer=protect,
     # theme 은 rxconfig.py 의 RadixThemesPlugin 에서 설정(appearance="dark").
     stylesheets=["styles.css"],
     # ★다크 강제: 배포(prod) 빌드는 next-themes 가 localStorage["theme"] 또는 시스템

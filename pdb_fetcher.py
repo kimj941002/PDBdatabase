@@ -11,8 +11,8 @@ from config import (
     RCSB_ENTRY_API, RCSB_POLYMER_ENTITY_API,
     MAX_WORKERS
 )
-from utils import api_call_with_retry, create_cached_session
-from database import insert_structure, get_structures_by_uniprot
+from utils import api_call_strict, create_cached_session
+from database import insert_structure, get_structure_owners
 
 # 수용액(물) 및 흔한 버퍼 이온 — 리간드로 취급하지 않음
 EXCLUDE_LIGANDS = {
@@ -33,7 +33,7 @@ def fetch_entry_info(pdb_id: str, session) -> dict | None:
         dict: Entry API 응답 전체 (실패 시 None)
     """
     url = f"{RCSB_ENTRY_API}/{pdb_id}"
-    return api_call_with_retry(url, session=session)
+    return api_call_strict(url, session=session)
 
 
 def extract_method_and_resolution(entry_data: dict) -> tuple[str, float | None]:
@@ -133,7 +133,7 @@ def fetch_polymer_entity(pdb_id: str, entity_id: str, session) -> dict | None:
         dict: Polymer Entity API 응답 전체 (실패 시 None)
     """
     url = f"{RCSB_POLYMER_ENTITY_API}/{pdb_id}/{entity_id}"
-    return api_call_with_retry(url, session=session)
+    return api_call_strict(url, session=session)
 
 
 def find_target_entity(pdb_id: str, polymer_entity_ids: list[str],
@@ -341,7 +341,7 @@ def process_single_pdb(pdb_id: str, target_uniprot_id: str, session) -> dict | N
 
 
 def fetch_all_structures(pdb_ids: list[str], target_uniprot_id: str,
-                         progress_callback=None) -> list[dict]:
+                         progress_callback=None) -> tuple[list[dict], int]:
     """
     PDB ID 목록 전체를 병렬로 처리하여 구조 정보를 수집합니다.
     이미 DB에 수집된 PDB ID는 건너뛰고 신규 항목만 처리합니다 (증분 수집).
@@ -353,19 +353,25 @@ def fetch_all_structures(pdb_ids: list[str], target_uniprot_id: str,
         progress_callback: 진행률 콜백 함수 (current, total) → None (Streamlit용)
 
     Returns:
-        list[dict]: 신규 수집된 구조 정보 목록
+        (신규 수집된 구조 정보 목록, 장애로 실패한 구조 수)
     """
     # 이미 수집된 PDB ID 조회 → 신규 항목만 처리 (증분 수집)
-    existing_ids = {s["structure_id"] for s in get_structures_by_uniprot(target_uniprot_id)}
+    # 다른 단백질 소속으로 이미 등록된 구조(두 단백질 복합체)도 건너뛴다 — 소속을 빼앗지 않음
+    owners = get_structure_owners(pdb_ids)
+    existing_ids = set(owners)
+    shared = sorted(pid for pid, uid in owners.items() if uid != target_uniprot_id)
+    if shared:
+        print(f"[INFO] 다른 단백질에 이미 등록된 구조 {len(shared)}개: {', '.join(shared[:10])}")
     target_ids = [pid for pid in pdb_ids if pid not in existing_ids]
     total = len(target_ids)
     print(f"[INFO] UniProt PDB 전체: {len(pdb_ids)}개 | 이미 수집: {len(existing_ids)}개 | 신규 수집 대상: {total}개")
 
     if total == 0:
         print("[OK] 신규 수집 대상 없음. 기존 데이터를 그대로 사용합니다.")
-        return []
+        return [], 0
 
     results = []
+    failed = 0
     completed_count = 0
 
     # CachedSession은 스레드별로 개별 생성 (thread-safe 문제 방지)
@@ -391,6 +397,7 @@ def fetch_all_structures(pdb_ids: list[str], target_uniprot_id: str,
                     insert_structure(structure)
                     results.append(structure)
             except Exception as e:
+                failed += 1
                 print(f"[WARN] {pdb_id} 처리 오류: {e}")
 
             # 진행률 표시
@@ -401,8 +408,8 @@ def fetch_all_structures(pdb_ids: list[str], target_uniprot_id: str,
             if progress_callback:
                 progress_callback(completed_count, total)
 
-    print(f"[OK] 수집 완료: 총 {len(results)}개 구조 저장됨")
-    return results
+    print(f"[OK] 수집 완료: 총 {len(results)}개 구조 저장됨 (실패 {failed}개)")
+    return results, failed
 
 
 # ─────────────────────────────────────────────
@@ -421,7 +428,7 @@ if __name__ == "__main__":
     print("Phase 3 테스트: cMET PDB 구조 수집")
     print("=" * 50)
 
-    results = fetch_all_structures(TEST_PDB_IDS, TARGET_UNIPROT)
+    results, _ = fetch_all_structures(TEST_PDB_IDS, TARGET_UNIPROT)
 
     print()
     print("[결과 요약]")

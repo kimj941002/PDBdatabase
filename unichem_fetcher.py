@@ -46,13 +46,13 @@ def map_ccd_to_chembl(ccd: str) -> str | None:
                           json={"type": "sourceID", "compound": ccd, "sourceID": PDBE_SRC_ID},
                           timeout=TIMEOUT)
         if r.status_code != 200:
-            return None
+            raise RuntimeError(f"UniChem HTTP {r.status_code}")
         for comp in r.json().get("compounds", []):
             for s in comp.get("sources", []):
                 if s.get("shortName") == "chembl" or s.get("id") == 1:
                     return s.get("compoundId")
-    except Exception as e:
-        print(f"[WARN] UniChem 조회 실패 ({ccd}): {e}")
+    except (requests.RequestException, ValueError) as e:
+        raise RuntimeError(f"UniChem 조회 실패: {type(e).__name__}") from e
     return None
 
 
@@ -134,7 +134,11 @@ def run(uniprot_acc: str = "P08581") -> dict:
             _save_mapping(ccd, None)   # 첨가물은 NULL sentinel
             skipped += 1
             continue
-        chembl = map_ccd_to_chembl(ccd)
+        try:
+            chembl = map_ccd_to_chembl(ccd)
+        except RuntimeError as e:      # 장애는 '매핑 없음'으로 저장하지 않는다 → 다음에 재시도
+            print(f"[WARN] {ccd}: {e}")
+            continue
         _save_mapping(ccd, chembl)
         if chembl:
             mapped += 1

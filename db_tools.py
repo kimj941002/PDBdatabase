@@ -77,12 +77,9 @@ def run_readonly_sql(sql: str) -> str:
         return f"[거부됨] {s}"
     try:
         with get_engine().connect() as conn:
-            # read-only + 문장 타임아웃 (안전)
-            try:
-                conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-                conn.exec_driver_sql("SET LOCAL statement_timeout = 8000")
-            except Exception:
-                pass
+            # read-only + 문장 타임아웃. 설정에 실패하면 쿼리를 실행하지 않는다.
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+            conn.exec_driver_sql("SET LOCAL statement_timeout = 8000")
             result = conn.execute(text(s))
             cols = list(result.keys())
             rows = result.fetchmany(_MAX_ROWS + 1)

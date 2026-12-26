@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from sqlalchemy import text, bindparam
 
-from db_config import get_engine
+from db_config import get_engine, read_conn
 
 
 # ── 스키마 보장(멱등) — 배포 DB 에 새 테이블이 없을 때 대비 ──
@@ -52,8 +52,11 @@ def ensure_playground_schema() -> None:
     if _ensured:
         return
     try:
-        with get_engine().begin() as conn:
-            conn.exec_driver_sql(_PLAYGROUND_DDL)
+        with read_conn() as conn:      # 이미 있으면 DDL 을 실행하지 않는다(다른 화면의 조회와 잠금 충돌 방지)
+            exists = conn.execute(text("SELECT to_regclass('playground_papers') IS NOT NULL")).scalar()
+        if not exists:
+            with get_engine().begin() as conn:
+                conn.exec_driver_sql(_PLAYGROUND_DDL)
         _ensured = True
     except Exception as e:
         print(f"[WARN] Playground 스키마 보장 실패: {e}")
@@ -78,7 +81,7 @@ def create_playground(uniprot_id: str, name: str, parent_id=None) -> int:
 def list_playgrounds(uniprot_id: str) -> list[dict]:
     """이 단백질의 모든 Playground (트리 구성용 — parent_id 포함), 생성순."""
     ensure_playground_schema()
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT pg.id, pg.parent_id, pg.uniprot_id, pg.name,
                    (pg.digest IS NOT NULL AND pg.digest <> '') AS has_digest,
@@ -86,7 +89,7 @@ def list_playgrounds(uniprot_id: str) -> list[dict]:
                    (SELECT count(*) FROM playground_messages m
                       WHERE m.playground_id = pg.id) AS n_messages
             FROM playgrounds pg
-            WHERE pg.uniprot_id = :uid OR (:uid IS NULL AND pg.uniprot_id IS NULL)
+            WHERE pg.uniprot_id IS NOT DISTINCT FROM CAST(:uid AS TEXT)
             ORDER BY pg.created_at ASC, pg.id ASC
         """), {"uid": uniprot_id or None}).mappings().all()
     out = []
@@ -104,7 +107,7 @@ def list_playgrounds(uniprot_id: str) -> list[dict]:
 
 
 def get_playground(pid: int) -> dict | None:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         row = conn.execute(text("""
             SELECT id, parent_id, uniprot_id, name, digest, digest_updated_at, created_at
             FROM playgrounds WHERE id = :id
@@ -136,7 +139,7 @@ def update_digest(pid: int, digest: str) -> None:
 def delete_playground(pid: int) -> None:
     """Playground 삭제 (자식·메시지·문헌 cascade). Storage 객체도 정리."""
     # 하위 트리(자기 포함)의 storage_path 수집 → Storage 제거
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         ids = _descendant_ids(conn, pid)
         paths = []
         if ids:
@@ -171,7 +174,7 @@ def _descendant_ids(conn, pid: int) -> list[int]:
 # playground_messages
 # ═══════════════════════════════════════════
 def get_messages(pid: int) -> list[dict]:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT id, role, content, created_at
             FROM playground_messages WHERE playground_id = :pid
@@ -209,7 +212,7 @@ def delete_message(mid: int) -> None:
 # playground_papers (연결 문헌)
 # ═══════════════════════════════════════════
 def list_playground_papers(pid: int) -> list[dict]:
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         rows = conn.execute(text("""
             SELECT id, title, doi, storage_path, matched_structure_id, matched
             FROM playground_papers WHERE playground_id = :pid ORDER BY id ASC
@@ -244,7 +247,7 @@ def set_paper_match(paper_id: int, structure_id: str) -> None:
 
 def delete_playground_paper(paper_id: int) -> None:
     """연결 문헌 삭제 (+ Storage 객체 정리)."""
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         row = conn.execute(text("SELECT storage_path FROM playground_papers WHERE id = :id"),
                            {"id": paper_id}).first()
     sp = row[0] if row else None
@@ -273,7 +276,7 @@ def match_paper_to_db(uniprot_id: str, title: str = "", doi: str = "") -> dict |
     {structure_id, title, doi, has_structured} 반환, 없으면 None.
     """
     doi = (doi or "").strip().lower()
-    with get_engine().connect() as conn:
+    with read_conn() as conn:
         if doi:
             row = conn.execute(text("""
                 SELECT ps.structure_id, p.title, ps.doi,
