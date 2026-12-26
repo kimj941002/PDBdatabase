@@ -1,6 +1,6 @@
 """운영 도구(백업·복원)용 Postgres 연결. 순수 파이썬 드라이버 pg8000 을 쓴다.
 
-앱(db_config)과 달리 SQLAlchemy 를 거치지 않는다: COPY 스트리밍이 필요하기 때문.
+앱(db/connection.py)과 달리 SQLAlchemy 를 거치지 않는다: COPY 스트리밍이 필요하기 때문.
 비밀번호 등 접속 정보는 절대 출력하지 않는다.
 """
 from __future__ import annotations
@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_SECRETS = ROOT / ".streamlit" / "secrets.toml"
+DEFAULT_SECRETS = ROOT / ".secrets" / "secrets.toml"
 
 
 def load_secrets(path: str | None = None) -> dict:

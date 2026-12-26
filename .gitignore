@@ -2,7 +2,7 @@
 *.db
 .web
 assets/external/
-# 데이터베이스 — 단일 진실의 원천은 Supabase(Postgres). (UNIFIED_MIGRATION_PLAN.md)
+# 데이터베이스 — 단일 진실의 원천은 Supabase(Postgres).
 # protein_data.db 는 Supabase 이전 완료 후 추적 제외 (로컬 원본 백업으로만 보관).
 protein_data.db
 
@@ -27,8 +27,8 @@ reflex.lock/
 .env
 *.env
 
-# Streamlit Secrets (실제 키 파일 — 절대 GitHub에 올리지 말 것)
-.streamlit/secrets.toml
+# 비밀값 (실제 키 파일 — 절대 GitHub에 올리지 말 것)
+.secrets/secrets.toml
 
 # VS Code 설정
 .vscode/
@@ -44,4 +44,3 @@ papers/*.pdf
 
 # Reflex 업로드 서빙 디렉토리 (런타임 생성)
 uploaded_files/
-deploy/_logs/

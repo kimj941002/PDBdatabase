@@ -3,14 +3,14 @@ import asyncio
 import unittest
 from unittest import mock
 
-import access_gate
-import klifs_fetcher
-import mutation_analyzer
-import paper_pipeline
-import utils
-from complex_fetcher import parse_branched_linkage
+from pdb_database import access_gate
+from pdb_database.collectors import klifs as klifs_fetcher
+from pdb_database.collectors import mutations as mutation_analyzer
+from pdb_database.ai import paper_pipeline
+from pdb_database import utils
+from pdb_database.collectors.complexes import parse_branched_linkage
 from ops.restore import read_pg_csv
-from uniprot_fetcher import ACCESSION_RE, normalize_gene_name
+from pdb_database.collectors.uniprot import ACCESSION_RE, normalize_gene_name
 
 
 class Resp:
@@ -128,7 +128,7 @@ class Gate(unittest.TestCase):
 
     def test_public_without_password_refuses_to_start(self):
         with mock.patch.dict("os.environ", {"PDB_SHARE": "1"}), \
-                mock.patch("db_config._load_secrets", return_value={"APP_PASSWORD": ""}):
+                mock.patch("pdb_database.db.connection._load_secrets", return_value={"APP_PASSWORD": ""}):
             with self.assertRaises(RuntimeError):
                 access_gate.required_password()
 
@@ -145,14 +145,14 @@ class MutationMapping(unittest.TestCase):
     WT = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQ"
 
     def test_deletion_does_not_shift(self):
-        import mutation_analyzer as M
+        from pdb_database.collectors import mutations as M
         pdb = self.WT[:20] + self.WT[23:40] + "A" + self.WT[41:]     # 21~23 결실 + 41번 치환
         seg = [{"entity_id": "1", "pdb_start": 1, "pdb_end": len(pdb), "unp_start": 1, "unp_end": len(self.WT)}]
         got = M.compare_sequences(self.WT, pdb, M.build_pdb_to_unp_map(seg, pdb, self.WT))
         self.assertEqual([m["mutation"] for m in got], [f"{self.WT[40]}41A"])
 
     def test_same_length_segment_is_one_to_one(self):
-        import mutation_analyzer as M
+        from pdb_database.collectors import mutations as M
         seg = [{"entity_id": "1", "pdb_start": 3, "pdb_end": 5, "unp_start": 10, "unp_end": 12}]
         self.assertEqual(M.build_pdb_to_unp_map(seg, "GGQIS", self.WT), {3: 10, 4: 11, 5: 12})
 

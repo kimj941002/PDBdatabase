@@ -36,7 +36,7 @@ def _alive(port: int) -> bool:
 def _fingerprint(port: int) -> str:
     """화면 빌드에 영향을 주는 것: 화면 코드, 설정, 스타일, Reflex 버전, 포트."""
     h = hashlib.sha256(f"{version('reflex')}:{port}".encode())
-    files = [ROOT / "rxconfig.py", *sorted((ROOT / "pcb_reflex").rglob("*.py")),
+    files = [ROOT / "rxconfig.py", *sorted((ROOT / "pdb_database").rglob("*.py")),
              *sorted(p for p in (ROOT / "assets").rglob("*") if p.is_file() and "external" not in p.parts)]
     for f in files:
         h.update(f.relative_to(ROOT).as_posix().encode() + f.read_bytes())
@@ -69,7 +69,7 @@ def _backup_notice() -> None:
     days = (time.time() - done[-1].stat().st_mtime) / 86400 if done else None
     if days is None or days > 3:
         print(f"[!] {'백업이 없습니다' if days is None else f'마지막 백업이 {days:.0f}일 전입니다'}. "
-              "지금 백업: python -X utf8 -m ops.backup  (매일 자동: OPERATE.md 참고)", flush=True)
+              "지금 백업: python -X utf8 -m ops.backup  (매일 자동: docs/OPERATE.md 참고)", flush=True)
 
 
 def main() -> int:
@@ -91,7 +91,7 @@ def main() -> int:
     os.environ.update(REFLEX_API_URL=f"http://localhost:{a.port}", REFLEX_USE_GRANIAN="false",
                       PDB_SHARE="1" if a.share else "", PDB_LOCAL_SERVE="1")
     if a.share:
-        from access_gate import required_password
+        from pdb_database.access_gate import required_password
         required_password()          # 비밀번호가 비어 있으면 빌드 전에 바로 알린다
     _build(a.port)
     _backup_notice()
@@ -106,7 +106,7 @@ def main() -> int:
         threading.Thread(target=_open_when_ready, args=(a.port,), daemon=True).start()
     print(f"[*] 시작합니다: http://localhost:{a.port}  (종료: Ctrl+C)", flush=True)
     # 외부 접속은 Tailscale/터널이 이 주소로 넘겨준다. 공유기 네트워크에는 직접 열지 않는다.
-    uvicorn.run("pcb_reflex.pcb_reflex:app", factory=True, host="127.0.0.1", port=a.port,
+    uvicorn.run("pdb_database.pdb_database:app", factory=True, host="127.0.0.1", port=a.port,
                 log_level="warning", timeout_graceful_shutdown=5)
     return 0
 

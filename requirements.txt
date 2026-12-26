@@ -1,17 +1,14 @@
-requests>=2.28.0
-requests-cache>=1.0.0
-pandas>=1.3.0
-openpyxl>=3.0.0
-anthropic>=0.40.0
-python-dotenv>=1.0.0
-pypdf>=4.0.0
+# 앱 의존성 (Reflex Cloud 배포와 start.bat 이 함께 사용)
+reflex==0.9.6.post1      # 버전 고정: 새 버전은 화면 빌드·내부 설정이 달라 확인 후 올린다
 sqlalchemy>=2.0
 psycopg2-binary>=2.9
-
-reflex==0.9.6.post1
-# 논문 PDF 분석(figure/텍스트 추출) — analyze_paper.py 가 지연 임포트
-PyMuPDF>=1.24.0
-# 대용량 PDF Supabase Storage 직접 업로드 (Cloud 크기한계 우회)
-supabase>=2.0.0
-# 참고: streamlit / streamlit-aggrid / fastembed 는 런타임 미사용(구 코드 old_version/)
-#       → 클라우드 이미지 크기·메모리·콜드스타트 축소 위해 제거.
+pg8000>=1.31.5,<1.32     # psycopg2 가 막힌 PC 용. db/connection.py 가 내부 함수를 바꾸므로 버전 범위 고정
+anthropic>=0.40.0        # 논문 분석·AI 질의 (API 키 필요, 사용량만큼 과금)
+supabase>=2.0.0          # 논문 PDF 저장(Supabase Storage)
+PyMuPDF>=1.24.0          # 논문 PDF 글자·그림 추출
+pypdf>=4.0.0             # PyMuPDF 가 막힌 PC 의 대체(글자만)
+requests>=2.28.0
+requests-cache>=1.0.0
+python-dotenv>=1.0.0
+uvicorn>=0.30            # 이 PC 에서 실행할 때의 서버 (ops/serve.py)
+websockets>=13

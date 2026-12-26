@@ -1,0 +1,355 @@
+# collectors/mutations.py
+# PDB 구조에서 돌연변이(mutation)를 감지하는 모듈
+# SIFTS API로 PDB ↔ UniProt 잔기 번호를 매핑하고,
+# WT(UniProt) 서열과 PDB 서열을 비교하여 차이를 찾습니다.
+
+from __future__ import annotations
+import re
+from difflib import SequenceMatcher
+
+from pdb_database.config import SIFTS_API, RCSB_POLYMER_ENTITY_API
+from pdb_database.utils import api_call_strict, create_cached_session
+from pdb_database.db.database import get_protein, get_structure, insert_mutations_bulk
+from pdb_database.collectors.uniprot import ensure_sequence
+
+
+def get_sifts_mapping(pdb_id: str, target_uniprot_id: str,
+                      session=None) -> list[dict]:
+    """
+    PDBe SIFTS API로 PDB 잔기 번호 ↔ UniProt 잔기 번호 매핑을 가져옵니다.
+
+    Parameters:
+        pdb_id (str): PDB ID (예: '2WGJ')
+        target_uniprot_id (str): 타겟 단백질 UniProt ID (예: 'P08581')
+        session: CachedSession 또는 None
+
+    Returns:
+        list[dict]: 매핑 세그먼트 목록
+                    각 딕셔너리: {
+                        'entity_id': str,   # 이 구간이 속한 PDB entity
+                        'pdb_start': int,   # PDB entity 서열 번호 (1-indexed)
+                        'pdb_end': int,
+                        'unp_start': int,   # UniProt 잔기 번호
+                        'unp_end': int,
+                    }
+                    실패 시 빈 리스트
+    """
+    url = f"{SIFTS_API}/{pdb_id.lower()}"
+    data = api_call_strict(url, session=session)
+
+    if not data:
+        return []
+
+    # SIFTS 응답: {pdb_id_lower: {UniProt: {uniprot_id: {mappings: [...]}}}}
+    pdb_key = pdb_id.lower()
+    if pdb_key not in data:
+        return []
+
+    uniprot_section = data[pdb_key].get("UniProt", {})
+    target_mapping = uniprot_section.get(target_uniprot_id, {})
+    mappings = target_mapping.get("mappings", [])
+
+    segments = []
+    for m in mappings:
+        pdb_start = m.get("start", {}).get("residue_number")
+        pdb_end   = m.get("end",   {}).get("residue_number")
+        unp_start = m.get("unp_start")
+        unp_end   = m.get("unp_end")
+
+        # 매핑 정보가 완전한 경우만 포함
+        if None not in (pdb_start, pdb_end, unp_start, unp_end):
+            segments.append({
+                "entity_id": str(m.get("entity_id") or ""),
+                "pdb_start": pdb_start,
+                "pdb_end":   pdb_end,
+                "unp_start": unp_start,
+                "unp_end":   unp_end,
+            })
+
+    return segments
+
+
+def build_pdb_to_unp_map(sifts_segments: list[dict], pdb_sequence: str = "",
+                         wt_sequence: str = "") -> dict[int, int]:
+    """
+    SIFTS 세그먼트 목록을 {pdb_residue_idx → uniprot_pos} 딕셔너리로 변환합니다.
+
+    세그먼트의 PDB 길이와 UniProt 길이가 다르면 안에 결실·삽입이 있다는 뜻이다(예: 3VW8, 7TVD).
+    그대로 한 칸씩 대응시키면 그 뒤가 전부 밀려 가짜 변이가 되므로, 그 구간만 서열을 정렬한다.
+    """
+    mapping: dict[int, int] = {}
+    for seg in sifts_segments:
+        p0, u0 = seg["pdb_start"], seg["unp_start"]
+        n_pdb, n_unp = seg["pdb_end"] - p0 + 1, seg["unp_end"] - u0 + 1
+        if n_pdb == n_unp or not (pdb_sequence and wt_sequence):
+            mapping.update((p0 + i, u0 + i) for i in range(min(n_pdb, n_unp)))
+            continue
+        blocks = SequenceMatcher(None, pdb_sequence[p0 - 1:p0 - 1 + n_pdb],
+                                 wt_sequence[u0 - 1:u0 - 1 + n_unp], autojunk=False).get_opcodes()
+        for op, a1, a2, b1, b2 in blocks:
+            # equal = 일치, 길이가 같은 replace = 치환 변이. 나머지는 결실/삽입이라 대응 위치가 없다.
+            if op == "equal" or (op == "replace" and a2 - a1 == b2 - b1):
+                mapping.update((p0 + a1 + i, u0 + b1 + i) for i in range(a2 - a1))
+    return mapping
+
+
+def get_entity_sequence(pdb_id: str, entity_id: str = "1",
+                        session=None) -> str:
+    """
+    RCSB Polymer Entity API에서 construct 서열을 가져옵니다.
+
+    Parameters:
+        pdb_id (str): PDB ID
+        entity_id (str): Entity 번호 (보통 '1')
+        session: CachedSession
+
+    Returns:
+        str: 단일 문자 아미노산 서열 (없으면 빈 문자열)
+    """
+    url = f"{RCSB_POLYMER_ENTITY_API}/{pdb_id}/{entity_id}"
+    data = api_call_strict(url, session=session)
+    if not data:
+        return ""
+
+    # pdbx_seq_one_letter_code: 삽입 코드/gap 포함 원본 서열
+    seq = data.get("entity_poly", {}).get("pdbx_seq_one_letter_code_can", "")
+    if not seq:
+        seq = data.get("entity_poly", {}).get("pdbx_seq_one_letter_code", "")
+
+    # X (알 수 없는 잔기) 처리: 비교에서 제외
+    return seq.strip().replace("\n", "")
+
+
+def get_pdbx_mutation(pdb_id: str, entity_id: str, session=None) -> str | None:
+    """
+    RCSB에서 pdbx_mutation 필드(공식 mutation 기술)를 가져옵니다.
+
+    Returns:
+        str: mutation 기술 문자열 (없으면 None)
+    """
+    url = f"{RCSB_POLYMER_ENTITY_API}/{pdb_id}/{entity_id}"
+    data = api_call_strict(url, session=session)
+    if not data:
+        return None
+    return data.get("rcsb_polymer_entity", {}).get("pdbx_mutation")
+
+
+def compare_sequences(wt_sequence: str, pdb_sequence: str,
+                      pdb_to_unp: dict[int, int]) -> list[dict]:
+    """
+    WT 서열과 PDB construct 서열을 SIFTS 매핑 기반으로 비교하여 돌연변이를 찾습니다.
+
+    Parameters:
+        wt_sequence (str): UniProt WT 서열 (전체 단백질)
+        pdb_sequence (str): PDB construct 서열 (entity 서열)
+        pdb_to_unp (dict): {pdb_1indexed_pos: uniprot_pos}
+
+    Returns:
+        list[dict]: [{"mutation": "K1110A", "position": 1110}, ...]
+    """
+    mutations_found = []
+
+    for pdb_pos_1indexed, unp_pos in pdb_to_unp.items():
+        # PDB 서열에서 해당 위치의 아미노산
+        pdb_seq_idx = pdb_pos_1indexed - 1  # 0-indexed
+        if pdb_seq_idx < 0 or pdb_seq_idx >= len(pdb_sequence):
+            continue
+        pdb_aa = pdb_sequence[pdb_seq_idx]
+
+        # UniProt 서열에서 해당 위치의 WT 아미노산
+        unp_seq_idx = unp_pos - 1  # 0-indexed
+        if unp_seq_idx < 0 or unp_seq_idx >= len(wt_sequence):
+            continue
+        wt_aa = wt_sequence[unp_seq_idx]
+
+        # X는 알 수 없는 잔기 — 비교 제외
+        if pdb_aa == "X" or wt_aa == "X":
+            continue
+
+        # 차이 발견 → mutation
+        if pdb_aa != wt_aa:
+            mutation_code = f"{wt_aa}{unp_pos}{pdb_aa}"
+            mutations_found.append({
+                "mutation": mutation_code,
+                "position": unp_pos,
+            })
+
+    return mutations_found
+
+
+def validate_mutation_wt(mutation_code: str, canonical_seq: str) -> bool:
+    """변이 표기 ``X{pos}Y`` 의 WT 글자 X 가 canonical 서열의 pos 위치와 일치하는지 검사.
+
+    **좌표계 정합성 게이트** — author/SEQRES 번호와 UniProt canonical 번호가 어긋난
+    구조에서 변이가 조용히 잘못 매핑되어 저장되는 것을 막는다.
+
+    참고: 현행 적재 경로(compare_sequences)는 WT 글자를 canonical 서열에서 직접
+    읽어 코드를 만들므로 by-construction 항상 통과한다(이 게이트는 현재 데이터에는
+    no-op). 다만 향후 다른 적재 경로(수동 입력·논문 추출 등)가 추가될 때를 위한
+    **안전망**으로 둔다.
+
+    Returns:
+        bool: 일치(또는 비표준 표기로 판정 불가) True / canonical 불일치 False
+    """
+    m = re.match(r'^([A-Z])(\d+)([A-Z])$', (mutation_code or "").strip())
+    if not m:
+        return True  # 비표준 표기(예: 결실/삽입)는 이 게이트 대상 아님
+    wt, pos = m.group(1), int(m.group(2))
+    if pos < 1 or pos > len(canonical_seq):
+        return False
+    return canonical_seq[pos - 1] == wt
+
+
+def apply_wt_gate(structure_id: str, classified: list[dict],
+                  canonical_seq: str) -> list[dict]:
+    """분류된 변이 목록에 WT 게이트를 적용 — 불일치 행은 차단하고 로깅한다."""
+    if not canonical_seq:
+        return classified
+    kept = []
+    for mut in classified:
+        if validate_mutation_wt(mut["mutation"], canonical_seq):
+            kept.append(mut)
+        else:
+            mm = re.match(r'^([A-Z])(\d+)([A-Z])$', mut["mutation"])
+            pos = int(mm.group(2)) if mm else 0
+            actual = canonical_seq[pos - 1] if 0 < pos <= len(canonical_seq) else "?"
+            print(f"[BLOCK] {structure_id}: WT 불일치로 저장 차단 — {mut['mutation']} "
+                  f"(canonical[{pos}]='{actual}')")
+    return kept
+
+
+def classify_mutations(mutations_found: list[dict],
+                       pdbx_mutation: str | None) -> list[dict]:
+    """
+    감지된 돌연변이를 engineered / natural_variant로 분류합니다.
+
+    분류 기준:
+    - pdbx_mutation 필드(공식 기술)에 언급된 위치 → 'engineered'
+    - 그 외 → 'natural_variant'
+
+    Parameters:
+        mutations_found (list[dict]): compare_sequences() 반환값
+        pdbx_mutation (str|None): RCSB pdbx_mutation 필드 값
+
+    Returns:
+        list[dict]: [{"mutation": "K1110A", "type": "engineered"}, ...]
+    """
+    # pdbx_mutation 문자열에서 언급된 위치 번호 추출
+    engineered_positions = set()
+    if pdbx_mutation:
+        # 숫자 추출 (예: "K1110A" → 1110, "1110A" → 1110)
+        positions = re.findall(r'\d+', pdbx_mutation)
+        engineered_positions = {int(p) for p in positions}
+
+    classified = []
+    for mut in mutations_found:
+        mutation_type = (
+            "engineered"
+            if mut["position"] in engineered_positions
+            else "natural_variant"
+        )
+        classified.append({
+            "mutation": mut["mutation"],
+            "position": mut["position"],
+            "type":     mutation_type,
+        })
+
+    return classified
+
+
+def analyze_mutations(structure_id: str, target_uniprot_id: str,
+                      session=None) -> list[dict]:
+    """
+    단일 PDB 구조의 돌연변이를 분석하고 DB를 업데이트합니다.
+
+    Parameters:
+        structure_id (str): PDB ID 또는 'AlphaFoldDB' source인 경우 AF ID
+        target_uniprot_id (str): 타겟 단백질 UniProt ID
+        session: CachedSession
+
+    Returns:
+        list[dict]: 최종 mutation 목록 [{"mutation": "K1110A", "type": "engineered"}, ...]
+    """
+    if session is None:
+        session = create_cached_session()
+
+    # AlphaFold 구조는 mutation 분석 불필요 → 빈 배열 저장
+    structure = get_structure(structure_id)
+    if structure and structure.get("source") == "AlphaFoldDB":
+        print(f"[INFO] {structure_id}: AlphaFold 구조 — mutation 분석 skip")
+        insert_mutations_bulk(structure_id, [])
+        return []
+
+    print(f"[INFO] {structure_id}: mutation 분석 중...")
+
+    # 1. WT 서열 (sequences/ 폴더의 FASTA 파일에서 읽음)
+    protein_data = get_protein(target_uniprot_id)
+    if not protein_data:
+        print(f"[WARN] {structure_id}: WT 서열 없음 (DB에 단백질 정보 없음)")
+        return []
+    wt_sequence = ensure_sequence(protein_data)
+    if not wt_sequence:
+        print(f"[WARN] {structure_id}: WT 서열 없음")
+        return []
+
+    # 2. SIFTS 매핑 가져오기
+    sifts_segments = get_sifts_mapping(structure_id, target_uniprot_id, session)
+    if not sifts_segments:
+        print(f"[WARN] {structure_id}: SIFTS 매핑 없음")
+        insert_mutations_bulk(structure_id, [])
+        return []
+
+    # 3. entity 별로 따로 서열을 비교한다. 한 단백질이 여러 entity 로 나뉜 구조(예: 22GC)에서
+    #    구간을 합치면 서로 다른 조각의 위치 번호가 섞여 가짜 변이가 수백 개 생긴다.
+    found: dict[str, dict] = {}
+    for entity_id in dict.fromkeys(s["entity_id"] for s in sifts_segments if s["entity_id"]):
+        pdb_sequence = get_entity_sequence(structure_id, entity_id, session)
+        if not pdb_sequence:
+            print(f"[WARN] {structure_id}: entity {entity_id} 서열 없음")
+            continue
+        pdb_to_unp = build_pdb_to_unp_map([s for s in sifts_segments if s["entity_id"] == entity_id],
+                                          pdb_sequence, wt_sequence)
+        raw = compare_sequences(wt_sequence, pdb_sequence, pdb_to_unp)
+        # engineered / natural_variant 분류
+        for m in classify_mutations(raw, get_pdbx_mutation(structure_id, entity_id, session)):
+            found.setdefault(m["mutation"], m)
+    classified = list(found.values())
+
+    # 4. WT 게이트: canonical(UniProt) 좌표와 불일치하는 변이는 저장 차단 + 로깅
+    #     (좌표계 오염/조용한 오매핑 방지 — C3 정합성)
+    classified = apply_wt_gate(structure_id, classified, wt_sequence)
+
+    # 5. structure_mutations 테이블에 저장 (모든 position 은 UniProt canonical 좌표)
+    insert_mutations_bulk(structure_id, classified)
+
+    if classified:
+        print(f"[OK] {structure_id}: {len(classified)}개 mutation 감지: "
+              f"{[m['mutation'] for m in classified[:3]]}{'...' if len(classified) > 3 else ''}")
+    else:
+        print(f"[OK] {structure_id}: Wild-type (mutation 없음)")
+
+    return classified
+
+
+def analyze_all_structures(uniprot_id: str, session=None) -> None:
+    """
+    DB에 저장된 모든 PDB 구조에 대해 mutation 분석을 실행합니다.
+
+    Parameters:
+        uniprot_id (str): 분석할 단백질의 UniProt ID
+        session: CachedSession
+    """
+    from pdb_database.db.database import get_structures_by_uniprot
+
+    if session is None:
+        session = create_cached_session()
+
+    structures = get_structures_by_uniprot(uniprot_id)
+    print(f"[INFO] mutation 분석 대상: {len(structures)}개 구조")
+
+    for struct in structures:
+        sid = struct["structure_id"]
+        try:
+            analyze_mutations(sid, uniprot_id, session)
+        except Exception as e:
+            print(f"[WARN] {sid} mutation 분석 오류: {e}")

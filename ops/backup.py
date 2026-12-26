@@ -128,7 +128,7 @@ def main(argv=None) -> int:
     m = {"created_at": datetime.now().astimezone().isoformat(), "tables": dump_tables(params, dest)}
     m["storage"] = {} if a.no_storage else dump_storage(s, dest)
     m["storage_included"] = not a.no_storage
-    shutil.copy(pgconn.ROOT / "supabase_schema.sql", dest / "schema.sql")
+    shutil.copy(pgconn.ROOT / "pdb_database" / "db" / "schema.sql", dest / "schema.sql")
     (dest / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"[완료] 표 {len(m['tables'])}개, {sum(t['rows'] for t in m['tables'].values())}행")
     if a.keep > 0:

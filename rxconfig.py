@@ -2,8 +2,8 @@ import os
 
 import reflex as rx
 
-# Reflex 앱 설정 (Stage 3 — Streamlit 과 공존, 같은 Supabase + 같은 서비스 계층)
-# AG Grid 는 자체 래퍼(pcb_reflex/ag_grid_wrap.py, ag-grid-react community)로 — 로그인 불필요.
+# Reflex 앱 설정
+# AG Grid 는 자체 래퍼(pdb_database/ag_grid.py, ag-grid-react community)로 — 로그인 불필요.
 #
 # 배포(공유) 시: API_URL 환경변수에 공개 https 주소를 넣으면 프론트가 그 주소로 백엔드(websocket)에 연결.
 #   예) API_URL=https://pdb.example.com
@@ -20,7 +20,7 @@ _theme = rx.theme(
 )
 
 _cfg = {
-    "app_name": "pcb_reflex",
+    "app_name": "pdb_database",
     "plugins": [
         rx.plugins.RadixThemesPlugin(theme=_theme),
         rx.plugins.SitemapPlugin(),
