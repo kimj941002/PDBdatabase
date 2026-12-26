@@ -1,6 +1,6 @@
 # 앱 의존성 (Reflex Cloud 배포와 start.bat 이 함께 사용)
 reflex==0.9.6.post1      # 버전 고정: 새 버전은 화면 빌드·내부 설정이 달라 확인 후 올린다
-sqlalchemy>=2.0
+sqlalchemy>=2.0,<2.1     # 2.1 은 greenlet 을 함께 설치하지 않아 서버에서 앱이 시작되지 않는다
 psycopg2-binary>=2.9
 pg8000>=1.31.5,<1.32     # psycopg2 가 막힌 PC 용. db/connection.py 가 내부 함수를 바꾸므로 버전 범위 고정
 anthropic>=0.40.0        # 논문 분석·AI 질의 (API 키 필요, 사용량만큼 과금)

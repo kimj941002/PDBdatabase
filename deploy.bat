@@ -2,6 +2,8 @@
 rem Reflex Cloud 배포: 더블클릭하면 이 폴더의 코드가 올라간다 (설정: cloud.yml, 안내: docs/OPERATE.md)
 chcp 65001 >nul
 cd /d "%~dp0"
+rem 패키지가 설치된 miniconda 파이썬을 먼저 쓴다 (더블클릭하면 Microsoft Store 파이썬이 잡힘)
+if exist "%USERPROFILE%\miniconda3\python.exe" set "PATH=%USERPROFILE%\miniconda3;%USERPROFILE%\miniconda3\Library\bin;%USERPROFILE%\miniconda3\Scripts;%PATH%"
 python -X utf8 ops\make_env.py || goto fail
 python -X utf8 -m reflex login || goto fail
 python -X utf8 -m reflex deploy ^

@@ -15,6 +15,9 @@ if (-not (Get-Command cloudflared -ErrorAction SilentlyContinue)) { throw "cloud
 function Test-App { try { (Invoke-WebRequest "http://127.0.0.1:$Port/ping" -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200 } catch { $false } }
 if (Test-App) { throw "앱이 이미 실행 중입니다. start.bat 창을 먼저 닫으세요 (공유용은 비밀번호를 켜고 다시 시작해야 합니다)." }
 
+# 패키지가 설치된 miniconda 파이썬을 먼저 쓴다 (없으면 PATH 의 python)
+$conda = "$env:USERPROFILE\miniconda3"
+if (Test-Path "$conda\python.exe") { $env:Path = "$conda;$conda\Library\bin;$conda\Scripts;$env:Path" }
 $app = Start-Process python -ArgumentList "-X utf8 -m ops.serve --share --no-browser --port $Port" -WorkingDirectory $root -NoNewWindow -PassThru
 try {
   while (-not (Test-App)) { if ($app.HasExited) { throw "앱이 시작되지 않았습니다. 위 메시지를 확인하세요." }; Start-Sleep 1 }

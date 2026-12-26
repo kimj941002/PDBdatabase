@@ -5,6 +5,9 @@
 param([string]$At = "12:30", [int]$Keep = 14)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+# 패키지가 설치된 miniconda 파이썬을 먼저 쓴다 (없으면 PATH 의 python)
+$conda = "$env:USERPROFILE\miniconda3"
+if (Test-Path "$conda\python.exe") { $env:Path = "$conda;$conda\Library\bin;$conda\Scripts;$env:Path" }
 $python = (Get-Command python).Source
 if (-not (Test-Path (Join-Path $root ".secrets\secrets.toml"))) { throw "$root\.secrets\secrets.toml 이 없습니다. 앱을 쓰는 폴더에서 실행하세요." }
 $out = Join-Path $env:USERPROFILE "PDB_backups"
