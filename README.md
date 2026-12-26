@@ -1,4 +1,4 @@
-# PDB database
+# PDBdatabase
 
 단백질 이름을 검색하면 PDB 구조, KLIFS, 변이, 약물, 임상, 논문 정보를 모아 보여주는 웹 앱.
 화면과 서버는 Reflex, 데이터베이스는 Supabase(Postgres)를 쓴다.

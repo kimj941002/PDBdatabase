@@ -1,5 +1,5 @@
 -- ============================================================
--- Supabase (PostgreSQL) 스키마 — protein-construct-builder + paper-analyzer 통합
+-- Supabase (PostgreSQL) 스키마 — PDBdatabase
 -- 사용법: Supabase 대시보드 → SQL Editor 에 붙여넣고 실행 (Stage 0).
 --
 -- 설계 메모:

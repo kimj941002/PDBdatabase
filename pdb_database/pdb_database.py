@@ -1,5 +1,5 @@
 """
-Protein Construct Builder — cMET 중심 구조 탐색 앱 (Reflex 0.9.6)
+PDBdatabase — 구조 탐색 앱 (Reflex 0.9.6)
 ===================================================================
 단일 페이지: PDB database (/) — 단백질 검색 → KLIFS 구조 표 → 변이 트랙 → 약물 테이블
 DB 접근은 db/database.py·collectors/pipeline.py 의 서비스 함수만 호출.
